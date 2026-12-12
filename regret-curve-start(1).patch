@@ -1,0 +1,22 @@
+--- a/scripts/regret_report.py
++++ b/scripts/regret_report.py
+@@ -419,7 +419,7 @@
+     fig.suptitle("Strategy comparison (mean over replicates; bands and bars show ± std)")
+     ax = axes[0]
+     ax.set_title("Cumulative regret per player")
+-    ax.set_xlabel("Learned observations per player")
++    ax.set_xlabel("Learned observations per player (curves start at the first sample)")
+     ax.set_ylabel("Regret (ms of one-way delay)")
+     colors = plt.get_cmap("tab10")
+     for index, (label, items) in enumerate(groups.items()):
+@@ -427,7 +427,9 @@
+         if not curves:
+             continue
+         limit = min(x[-1] for x, _ in curves)
+-        grid = np.linspace(0, limit, 100)
++        # Start where the data start: np.interp would repeat the first value to the left of it.
++        begin = max(x[0] for x, _ in curves)
++        grid = np.linspace(begin if begin < limit else 0.0, limit, 100)
+         stack = np.array([np.interp(grid, x, y) for x, y in curves])
+         mean = stack.mean(axis=0)
+         ax.plot(grid, mean, lw=2, color=colors(index), label=f"{label} (n={len(curves)})")

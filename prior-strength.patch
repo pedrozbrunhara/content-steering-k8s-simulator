@@ -1,0 +1,315 @@
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -53,8 +53,8 @@
+                       ucb1_bonus="sqrt(2*ln(completed_observations)/arm_observations)")
+         if strategy.endswith("_client"):
+             strength = DEFAULT_CLIENT_PRIOR_STRENGTH if client_prior_strength is None else client_prior_strength
+-            if not number(strength) or strength <= 0:
+-                raise ValueError("client_prior_strength must be a positive number")
++            if not number(strength) or strength < 0:
++                raise ValueError("client_prior_strength must be a non-negative number")
+             config["client_prior_strength"] = float(strength)
+         session_key, config_key = f"session:{sid}", f"run:{run_id}:config"
+         with self.redis.pipeline() as pipe:
+--- a/tests/test_client_scope.py
++++ b/tests/test_client_scope.py
+@@ -34,6 +34,13 @@
+     assert blend_stats({"n": 3, "reward_sum": 1}, {}, 5.0)["n"] == 3  # nothing to blend
+ 
+ 
++def test_zero_prior_ignores_the_shared_model():
++    shared = {"n": 20, "reward_sum": 18, "a00": 20, "b0": 18}
++    blended = blend_stats({"n": 3, "reward_sum": 1}, shared, 0.0)
++    assert blended["n"] == 3 and blended["reward_sum"] == 1 and blended["a00"] == 0
++    assert blend_stats({}, shared, 0.0)["n"] == 0  # a new player explores every arm
++
++
+ def test_strategy_sets_match_between_services():
+     assert policies.STRATEGIES == telemetry_store.STRATEGIES
+     assert "ucb1_client" in policies.STRATEGIES and "fixed_client" not in policies.STRATEGIES
+@@ -107,12 +114,14 @@
+         pass
+     else:
+         raise AssertionError("different prior strength must be a different run")
+-    for bad in (0, -1, True, "5"):
++    for bad in (-1, True, "5", float("nan")):
+         try:
+             store.register_session(f"bad{abs(hash(str(bad)))}", "c", strategy="linucb_client",
+                                    client_prior_strength=bad)
+         except ValueError:
+             continue
+         raise AssertionError(f"{bad!r} accepted")
++    store.register_session("zero", "e", strategy="linucb_client", client_prior_strength=0)
++    assert store.get_state("zero")["config"]["client_prior_strength"] == 0.0  # 0 disables the prior
+     store.register_session("plain", "d", strategy="ucb1")
+     assert "client_prior_strength" not in store.get_state("plain")["config"]
+--- a/client/assets/js/main.js
++++ b/client/assets/js/main.js
+@@ -61,6 +61,8 @@
+     cid: new URL(byId("manifest").value, location.href).href,
+     seed: Number.parseInt(query.get("seed"), 10) || 1,
+   };
++  const priorStrength = Number.parseFloat(query.get("prior_strength"));
++  if (Number.isFinite(priorStrength)) session.client_prior_strength = priorStrength;
+   const contentId = new URL(session.cid).pathname;
+   byId("session-id").textContent = session.sid;
+   byId("priority").textContent = "—";
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -663,6 +663,8 @@
+                 "seed": seed,
+                 "mpd": args.mpd,
+             }
++            if args.client_prior_strength is not None and strategy.endswith("_client"):
++                query["prior_strength"] = args.client_prior_strength
+             if role == "modified":
+                 query.update(
+                     attack_cdn=args.malicious_cdn,
+@@ -867,6 +869,9 @@
+             "run_id": run_id,
+             "strategy": strategy,
+             "seed": seed,
++            "client_prior_strength": (
++                args.client_prior_strength if strategy.endswith("_client") else None
++            ),
+             "sessions": sessions,
+             "configuration": {
+                 k: v
+@@ -969,6 +974,12 @@
+         help="Seed of the policy random stream; default: a new random seed for every run",
+     )
+     parser.add_argument(
++        "--client-prior-strength",
++        type=float,
++        help="Pseudo-observations of the shared model that the *_client strategies blend "
++        "into each player's own statistics; 0 disables the prior (default: the service default, 5)",
++    )
++    parser.add_argument(
+         "--replicate",
+         type=int,
+         default=1,
+@@ -1003,6 +1014,10 @@
+         parser.error(
+             "malicious-count must leave at least one honest player; replicate must be positive"
+         )
++    if args.client_prior_strength is not None and not (
++        0 <= args.client_prior_strength < float("inf")
++    ):
++        parser.error("client-prior-strength must be a finite number >= 0")
+     if args.malicious_count and (
+         args.attack_reward is None or not 0 < args.attack_reward < 1
+     ):
+--- a/scripts/run_grid.py
++++ b/scripts/run_grid.py
+@@ -9,7 +9,9 @@
+   it answers STALE and the runner flags the run.
+ * Clean runs only: a run that fails, or whose summary lists `problems`, is moved
+   to <output>-flagged/ and repeated, up to --max-attempts times.
+-* Resumable: finished (replicate, strategy) pairs are kept in
++* Prior ablation: --prior-strengths 0 5 runs every *_client strategy once per
++  prior value (0 disables the shared prior); other strategies run once.
++* Resumable: finished (replicate, strategy, prior) runs are kept in
+   <output>/grid-progress.jsonl. Run the same command again to continue.
+ 
+ It refuses to start when the video has irregular segment durations, because the
+@@ -116,12 +118,27 @@
+ # ------------------------------------------------------------------ helpers
+ 
+ 
+-def plan(strategies, replicates):
+-    """(replicate, strategy) pairs; the first strategy rotates each replicate."""
++def configurations(strategies, priors):
++    """(strategy, prior) pairs; only *_client strategies are repeated for each prior."""
++    configs = []
++    for strategy in strategies:
++        if priors and strategy.endswith("_client"):
++            configs += [(strategy, prior) for prior in priors]
++        else:
++            configs.append((strategy, None))
++    return configs
++
++
++def label(strategy, prior):
++    return strategy if prior is None else f"{strategy} (prior {prior:g})"
++
++
++def plan(configs, replicates):
++    """(replicate, strategy, prior) triples; the first configuration rotates each replicate."""
+     items = []
+     for replicate in range(1, replicates + 1):
+-        shift = (replicate - 1) % len(strategies)
+-        items += [(replicate, s) for s in strategies[shift:] + strategies[:shift]]
++        shift = (replicate - 1) % len(configs)
++        items += [(replicate, s, p) for s, p in configs[shift:] + configs[:shift]]
+     return items
+ 
+ 
+@@ -142,7 +159,7 @@
+     kube(context, "delete", "pod", "-l", "app=dash-client", "--ignore-not-found", check=False, quiet=True)
+ 
+ 
+-def execute(args, strategy, skip_warmup):
++def execute(args, strategy, prior, skip_warmup):
+     """Run one experiment. Returns (summary_path, error_message)."""
+     output = ROOT / args.output
+     before = summaries(output)
+@@ -151,6 +168,8 @@
+         "--clients", str(args.clients), "--seconds", str(args.seconds),
+         "--fault-manifest", args.fault_manifest, "--output", args.output,
+     ]
++    if prior is not None:
++        command += ["--client-prior-strength", str(prior)]
+     if skip_warmup:
+         command.append("--skip-warmup")
+     result = subprocess.run(command, cwd=ROOT)
+@@ -166,6 +185,8 @@
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(STRATEGIES))
++    parser.add_argument("--prior-strengths", nargs="+", type=float,
++                        help="Run each *_client strategy once per value (0 disables the shared prior)")
+     parser.add_argument("--replicates", type=int, default=3)
+     parser.add_argument("--clients", type=int, default=6)
+     parser.add_argument("--seconds", type=int, default=300)
+@@ -185,6 +206,12 @@
+     args = parser.parse_args()
+     if args.replicates < 1 or args.rewarm_every < 1 or args.max_attempts < 1:
+         parser.error("--replicates, --rewarm-every and --max-attempts must be positive")
++    if args.prior_strengths:
++        if not all(0 <= value < float("inf") for value in args.prior_strengths):
++            parser.error("--prior-strengths must be finite numbers >= 0")
++        if not any(s.endswith("_client") for s in args.strategies):
++            parser.error("--prior-strengths needs at least one *_client strategy")
++        args.prior_strengths = list(dict.fromkeys(args.prior_strengths))
+ 
+     errors = preflight(args)
+     if errors:
+@@ -193,11 +220,11 @@
+ 
+     output = ROOT / args.output
+     flagged_root = ROOT / f"{args.output}-flagged"
+-    items = plan(list(args.strategies), args.replicates)
++    items = plan(configurations(list(args.strategies), args.prior_strengths), args.replicates)
+     if args.dry_run:
+         print(f"{len(items)} runs, output {args.output}, CDN caches re-warmed every {args.rewarm_every} runs")
+-        for number, (replicate, strategy) in enumerate(items, 1):
+-            print(f"{number:3d}. replicate {replicate}  {strategy}")
++        for number, (replicate, strategy, prior) in enumerate(items, 1):
++            print(f"{number:3d}. replicate {replicate}  {label(strategy, prior)}")
+         return 0
+ 
+     output.mkdir(parents=True, exist_ok=True)
+@@ -213,22 +240,22 @@
+     if progress_file.exists():
+         for line in progress_file.read_text().splitlines():
+             record = json.loads(line)
+-            done.add((record["replicate"], record["strategy"]))
++            done.add((record["replicate"], record["strategy"], record.get("prior")))
+ 
+     pending = [item for item in items if item not in done]
+     log(f"{len(items)} runs planned, {len(items) - len(pending)} already done, {len(pending)} to go")
+     failed, durations, since_warm = [], [], args.rewarm_every
+     try:
+-        for index, (replicate, strategy) in enumerate(pending, 1):
++        for index, (replicate, strategy, prior) in enumerate(pending, 1):
+             for attempt in range(1, args.max_attempts + 1):
+                 if since_warm >= args.rewarm_every:
+                     recreate_cdns(args.context)
+                     since_warm = 0
+                 warm = since_warm == 0
+-                log(f"run {index}/{len(pending)}: replicate {replicate}, {strategy}, "
++                log(f"run {index}/{len(pending)}: replicate {replicate}, {label(strategy, prior)}, "
+                     f"attempt {attempt}{'' if warm else ' (reusing warm cache)'}")
+                 started = time.monotonic()
+-                summary_path, error = execute(args, strategy, skip_warmup=not warm)
++                summary_path, error = execute(args, strategy, prior, skip_warmup=not warm)
+                 since_warm += 1
+                 problems = []
+                 if summary_path and error is None:
+@@ -246,11 +273,11 @@
+                     shutil.move(str(run_dir), str(flagged_root / run_dir.name))
+                     log(f"  moved to {flagged_root.relative_to(ROOT)}/{run_dir.name}")
+             else:
+-                failed.append((replicate, strategy, error))
++                failed.append((replicate, strategy, prior, error))
+                 continue
+             durations.append(time.monotonic() - started)
+             with progress_file.open("a") as handle:
+-                handle.write(json.dumps({"replicate": replicate, "strategy": strategy,
++                handle.write(json.dumps({"replicate": replicate, "strategy": strategy, "prior": prior,
+                                          "run": str(summary_path.parent.relative_to(ROOT))}) + "\n")
+             remaining = len(pending) - index
+             eta = timedelta(seconds=int(remaining * sum(durations) / len(durations)))
+@@ -266,8 +293,8 @@
+         return 3
+ 
+     log(f"finished: {len(pending) - len(failed)} ok, {len(failed)} failed")
+-    for replicate, strategy, error in failed:
+-        log(f"  FAILED replicate {replicate} {strategy}: {error}")
++    for replicate, strategy, prior, error in failed:
++        log(f"  FAILED replicate {replicate} {label(strategy, prior)}: {error}")
+     print(f"\nAnalyse with:  python3 scripts/regret_report.py {args.output}")
+     return 1 if failed else 0
+ 
+--- a/scripts/regret_report.py
++++ b/scripts/regret_report.py
+@@ -150,6 +150,11 @@
+     truth_path: Path
+     times: np.ndarray
+     clients: list
++    prior: float = None  # shared-prior strength of *_client strategies
++
++    @property
++    def label(self):
++        return self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
+ 
+ 
+ def analyze(run_dir, summary, truth_path, delays, after):
+@@ -214,8 +219,11 @@
+                 (upto - start).astype(float), cumulative[upto] - cumulative[start],
+             )
+         )
++    config = ((summary.get("final") or {}).get("state") or {}).get("config") or {}
++    prior = config.get("client_prior_strength")
+     return Run(run_dir, summary.get("run_id", run_dir.name), summary["strategy"],
+-               truth_path, times, clients)
++               truth_path, times, clients,
++               float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None)
+ 
+ 
+ def client_metrics(result):
+@@ -257,6 +265,7 @@
+     decisions_best = sum(float(c.dec_best[-1]) for c in run.clients)
+     return {
+         "strategy": run.strategy,
++        "client_prior_strength": run.prior,
+         "run_id": run.run_id,
+         "clients": len(run.clients),
+         "observations": total,
+@@ -293,7 +302,7 @@
+ 
+ 
+ def print_table(run, rows, agg):
+-    print(f"\n{run.strategy}  {run.run_id}  (truth: {run.truth_path.name})")
++    print(f"\n{run.label}  {run.run_id}  (truth: {run.truth_path.name})")
+     print(f"{'client':>6} {'best':>7} {'picked best':>12} {'obs':>5} "
+           f"{'regret/obs':>11} {'% of random':>12} {'decisions best':>15}")
+     for row in rows:
+@@ -321,7 +330,7 @@
+ 
+ def plot_run(run, rows, agg, output, formats):
+     fig, axes = plt.subplots(2, 2, figsize=(13, 9), constrained_layout=True)
+-    fig.suptitle(f"{run.strategy} — {run.run_id}\nPer-client regret vs NetChaos ground truth",
++    fig.suptitle(f"{run.label} — {run.run_id}\nPer-client regret vs NetChaos ground truth",
+                  fontsize=13)
+     times, clients = run.times, run.clients
+     series = len(times) >= 2
+@@ -403,7 +412,7 @@
+     stems = {run.truth_path.stem for run in runs}
+     groups = defaultdict(list)
+     for run, agg in zip(runs, aggregates):
+-        label = run.strategy if len(stems) == 1 else f"{run.strategy} [{run.truth_path.stem}]"
++        label = run.label if len(stems) == 1 else f"{run.label} [{run.truth_path.stem}]"
+         groups[label].append((run, agg))
+ 
+     fig, axes = plt.subplots(1, 3, figsize=(17, 5.2), constrained_layout=True)

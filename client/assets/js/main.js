@@ -59,8 +59,10 @@ async function load(event) {
     strategy: byId("strategy").value,
     sid: newId(),
     cid: new URL(byId("manifest").value, location.href).href,
-    seed: 1,
+    seed: Number.parseInt(query.get("seed"), 10) || 1,
   };
+  const priorStrength = Number.parseFloat(query.get("prior_strength"));
+  if (Number.isFinite(priorStrength)) session.client_prior_strength = priorStrength;
   const contentId = new URL(session.cid).pathname;
   byId("session-id").textContent = session.sid;
   byId("priority").textContent = "—";

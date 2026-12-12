@@ -11,7 +11,10 @@ import redis
 
 from cmcd import cmcd_value, extract_cmcd
 PATHWAYS = ["cdn-1", "cdn-2", "cdn-3"]
-STRATEGIES = {"fixed", "random", "epsilon_greedy", "ucb1", "linucb"}
+LEARNING = ("epsilon_greedy", "ucb1", "linucb")
+# Keep in sync with STRATEGIES in steering-server/src/policies.py.
+STRATEGIES = {"fixed", "random", *LEARNING, *(f"{name}_client" for name in LEARNING)}
+DEFAULT_CLIENT_PRIOR_STRENGTH = 5.0
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
 RUN_TTL = int(os.getenv("RUN_TTL_SECONDS", "86400"))
@@ -39,7 +42,8 @@ class TelemetryStore:
     def ping(self):
         return bool(self.redis.ping())
 
-    def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1):
+    def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1,
+                         client_prior_strength=None):
         if not all(isinstance(v, str) and IDENTIFIER.fullmatch(v) for v in (run_id, sid)):
             raise ValueError("run_id and sid must contain 1-128 letters, digits, '_' or '-'")
         if strategy not in STRATEGIES or type(seed) is not int:
@@ -47,6 +51,11 @@ class TelemetryStore:
         config = dict(strategy=strategy, seed=seed,
                       policy_version=1, epsilon=0.2, linucb_alpha=1.0,
                       ucb1_bonus="sqrt(2*ln(completed_observations)/arm_observations)")
+        if strategy.endswith("_client"):
+            strength = DEFAULT_CLIENT_PRIOR_STRENGTH if client_prior_strength is None else client_prior_strength
+            if not number(strength) or strength < 0:
+                raise ValueError("client_prior_strength must be a non-negative number")
+            config["client_prior_strength"] = float(strength)
         session_key, config_key = f"session:{sid}", f"run:{run_id}:config"
         with self.redis.pipeline() as pipe:
             while True:
@@ -168,7 +177,12 @@ class TelemetryStore:
                           hashlib.sha256(f"{url}|{event.get('ts')}".encode()).hexdigest())
         seen_key = f"run:{run_id}:response:{sid}:{observation_id}"
         model_key = f"run:{run_id}:model:{pathway}"
+        # Per-session model: used by the "<strategy>_client" policies and kept
+        # for every strategy so per-client behavior can be analyzed afterwards.
+        client_key = f"run:{run_id}:sid:{sid}:model:{pathway}"
         x0, x1 = decision["context"]
+        update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+                      a11=x1*x1, b0=reward*x0, b1=reward*x1)
         with self.redis.pipeline() as pipe:
             while True:
                 try:
@@ -177,11 +191,11 @@ class TelemetryStore:
                         return "already_observed"
                     pipe.multi()
                     pipe.set(seen_key, decision_id, ex=RUN_TTL)
-                    pipe.hincrby(model_key, "n", 1)
-                    for field, value in dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
-                                             a11=x1*x1, b0=reward*x0, b1=reward*x1).items():
-                        pipe.hincrbyfloat(model_key, field, value)
-                    pipe.expire(model_key, RUN_TTL)
+                    for key in (model_key, client_key):
+                        pipe.hincrby(key, "n", 1)
+                        for field, value in update.items():
+                            pipe.hincrbyfloat(key, field, value)
+                        pipe.expire(key, RUN_TTL)
                     pipe.set(f"run:{run_id}:last_feedback", time.time(), ex=RUN_TTL)
                     self._audit(pipe, run_id, "learning_update", event, decision=decision,
                                 pathway=pathway, reward=reward)
@@ -200,6 +214,10 @@ class TelemetryStore:
                 pipe.hgetall(f"run:{run_id}:{kind}:{pathway}")
         pipe.hgetall(f"run:{run_id}:cmcd:session")
         config, decision, last_feedback, *values = pipe.execute()
+        clients = {}
+        for key in self.redis.scan_iter(match=f"run:{run_id}:sid:*:model:*"):
+            sid, pathway = key[len(f"run:{run_id}:sid:"):].split(":model:")
+            clients.setdefault(sid, {})[pathway] = self.redis.hgetall(key)
         return dict(
             run_id=run_id, config=json.loads(config) if config else None,
             last_decision=json.loads(decision) if decision else None,
@@ -207,4 +225,5 @@ class TelemetryStore:
             cdn=dict(zip(PATHWAYS, values[:3])),
             cmcd=dict(zip(PATHWAYS + ["session"], values[3:6] + [values[9]])),
             model=dict(zip(PATHWAYS, values[6:9])),
+            client_model=clients,
         )

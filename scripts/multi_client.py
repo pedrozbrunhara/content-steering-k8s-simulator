@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import secrets
 import socket
 import statistics
 import subprocess
@@ -17,7 +18,10 @@ import uuid
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-STRATEGIES = ("ucb1", "linucb", "epsilon_greedy", "fixed", "random")
+STRATEGIES = (
+    "ucb1", "linucb", "epsilon_greedy", "fixed", "random",
+    "ucb1_client", "linucb_client", "epsilon_greedy_client",
+)
 BROWSER_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
 PLAYER_BASE = "http://localhost:8080"
 
@@ -488,6 +492,7 @@ def warm_caches(cdn_bases, bucket, mpd, workers, timeout):
 
 def observe(playwright, args, strategy, output, warmup=None):
     run_id = f"multi-{strategy}-{uuid.uuid4().hex}"
+    seed = args.seed if args.seed is not None else secrets.randbelow(2**31 - 1) + 1
     directory = output / run_id
     directory.mkdir()
     browsers = [
@@ -655,8 +660,11 @@ def observe(playwright, args, strategy, output, warmup=None):
             query = {
                 "run_id": run_id,
                 "strategy": strategy,
+                "seed": seed,
                 "mpd": args.mpd,
             }
+            if args.client_prior_strength is not None and strategy.endswith("_client"):
+                query["prior_strength"] = args.client_prior_strength
             if role == "modified":
                 query.update(
                     attack_cdn=args.malicious_cdn,
@@ -860,6 +868,10 @@ def observe(playwright, args, strategy, output, warmup=None):
         summary = {
             "run_id": run_id,
             "strategy": strategy,
+            "seed": seed,
+            "client_prior_strength": (
+                args.client_prior_strength if strategy.endswith("_client") else None
+            ),
             "sessions": sessions,
             "configuration": {
                 k: v
@@ -957,6 +969,17 @@ def main():
         help="Reward the modified player claims for successful target-CDN video responses",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        help="Seed of the policy random stream; default: a new random seed for every run",
+    )
+    parser.add_argument(
+        "--client-prior-strength",
+        type=float,
+        help="Pseudo-observations of the shared model that the *_client strategies blend "
+        "into each player's own statistics; 0 disables the prior (default: the service default, 5)",
+    )
+    parser.add_argument(
         "--replicate",
         type=int,
         default=1,
@@ -991,6 +1014,10 @@ def main():
         parser.error(
             "malicious-count must leave at least one honest player; replicate must be positive"
         )
+    if args.client_prior_strength is not None and not (
+        0 <= args.client_prior_strength < float("inf")
+    ):
+        parser.error("client-prior-strength must be a finite number >= 0")
     if args.malicious_count and (
         args.attack_reward is None or not 0 < args.attack_reward < 1
     ):

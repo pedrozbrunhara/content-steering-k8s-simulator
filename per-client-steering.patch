@@ -1,0 +1,539 @@
+diff --git a/README.md b/README.md
+index d11682e..7338b31 100644
+--- a/README.md
++++ b/README.md
+@@ -59,11 +59,14 @@ The packaged MPD names the three CDN services and CSS directly. A dash-client po
+ | `epsilon_greedy` | Sample means, epsilon 0.2 and exploration of new arms |
+ | `ucb1` | `mean + sqrt(2 log(total) / observations)` |
+ | `linucb` | Disjoint ridge models, initial identity and alpha 1 |
++| `ucb1_client`, `epsilon_greedy_client`, `linucb_client` | The same policies per player (`sid`): the player's own statistics blended with the run model, which counts for at most `client_prior_strength` observations (default 5) |
+ 
+ The first session defines the run's strategy and seed; conflicting records are rejected. The seed controls the RNG for decisions, but report ordering and network scheduling must also be recorded for complete reproduction.
+ 
+ Each valid video segment attempt with `e=rr`, session, and decision trains the requested URL's CDN, once per CMCD report. A response of `rc=0` or HTTP error 4xx/5xx receives zero reward. For a 2xx response, the reward is `d/(d+5×ttlb)`, using media duration `d` and download time `ttlb` in milliseconds. The factor 5 increases sensitivity to delivery-time differences; it is an experiment parameter, not a CMCD standard. A successful fallback CDN receives its own reward; no previous stall is attributed to it. The result is a limited indicator of media delivery capacity, not the session's observed QoE. This is a simulator choice, not a formula prescribed by CMCD or Content Steering.
+ 
++With the `_client` strategies each player gets its own ranking. Every correlated response also trains a per-session model (`run:<id>:sid:<sid>:model:<pathway>`, kept for every strategy and exposed as `client_model` in `/v1/state/<run_id>`). A new player starts from the run-wide ranking and moves to its own evidence as it accumulates; the shared model is capped, so it never outweighs what the player has measured. `fixed` and `random` have no per-client variant.
++
+ LinUCB uses the context `[1, buffer_ms / (buffer_ms + 10000)]`, captured prior to the decision. `RELOAD-URI` carries the private `decision_id`, which the client copies to `cs_decision` in the media URL. These parameters serve simulator correlation and are not CMCD fields.
+ 
+ Decisions remain available during the session (one hour by default). A delayed report still trains if the session and decision exist. Absence of a report does not imply failure nor does it yield zero reward. An unavailable Redis makes the CSS return fixed priority to preserve playback.
+diff --git a/client/index.html b/client/index.html
+index b0777ae..70162bd 100644
+--- a/client/index.html
++++ b/client/index.html
+@@ -27,6 +27,9 @@
+       <option value="linucb">LinUCB (disjoint)</option>
+       <option value="fixed">Fixed priority</option>
+       <option value="random">Random</option>
++      <option value="ucb1_client">UCB1 (per client)</option>
++      <option value="epsilon_greedy_client">Epsilon-greedy (per client)</option>
++      <option value="linucb_client">LinUCB (per client)</option>
+     </select>
+     <label for="manifest">MPD URL</label>
+     <input class="form-control" id="manifest" required>
+diff --git a/docs/simulations.md b/docs/simulations.md
+index a0c4ce5..2ec1195 100644
+--- a/docs/simulations.md
++++ b/docs/simulations.md
+@@ -69,6 +69,27 @@ only by the runner, not by CSS policy.
+ 
+ For the 10-player attack experiment and matched controls, see [risk-matrix.md](risk-matrix.md).
+ 
++## Per-player CDN profiles
++
++The default NetChaos manifest delays each CDN the same way for every player, so
++one ranking is optimal for everyone and per-client ranking cannot help.
++`scripts/netchaos_profiles.py` generates one rule per (CDN, player) selecting
++players by the `steering-client-index` label, with the delay list rotated per
++player so each CDN has the same average delay across players:
++
++```sh
++.venv/bin/python scripts/netchaos_profiles.py --clients 6 \
++  --output manifests/per-client-netchaos.yaml
++.venv/bin/python scripts/multi_client.py --strategy linucb_client --clients 6 \
++  --seconds 300 --fault-manifest manifests/per-client-netchaos.yaml
++```
++
++The generator also writes `per-client-netchaos.truth.json` (delay and best CDN
++per player) to score results as regret. The delays are one-way and a starting
++point: calibrate them in a control run, since the reward `d/(d+5×ttlb)` only
++separates CDNs when TTLB differs by tens to hundreds of milliseconds. Compare
++`ucb1`/`linucb` with their `_client` variants on the same manifest.
++
+ ## Read and plot results
+ 
+ Each invocation writes `results/<output>/<timestamp>/<run_id>/`. The useful
+diff --git a/scripts/multi_client.py b/scripts/multi_client.py
+index 61dd164..75bbfab 100644
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -17,7 +17,10 @@ import uuid
+ import xml.etree.ElementTree as ET
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+-STRATEGIES = ("ucb1", "linucb", "epsilon_greedy", "fixed", "random")
++STRATEGIES = (
++    "ucb1", "linucb", "epsilon_greedy", "fixed", "random",
++    "ucb1_client", "linucb_client", "epsilon_greedy_client",
++)
+ BROWSER_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
+ PLAYER_BASE = "http://localhost:8080"
+ 
+diff --git a/scripts/netchaos_profiles.py b/scripts/netchaos_profiles.py
+new file mode 100644
+index 0000000..be6e5f6
+--- /dev/null
++++ b/scripts/netchaos_profiles.py
+@@ -0,0 +1,102 @@
++"""Generate a NetChaos manifest where every player has its own CDN delay profile.
++
++Player i (the dash-client pod labeled steering-client-index=i) gets the delay
++list rotated by i-1, so with delays 20,120,220 the best CDN is cdn-1 for
++player 1, cdn-2 for player 2, cdn-3 for player 3, cdn-1 for player 4, and so
++on. Every CDN has the same average delay across players, so a policy that
++ranks CDNs the same way for everyone cannot do better than chance, and any
++gain over it comes from ranking per client.
++
++The delay is one-way, applied to CDN egress toward the player (what NetChaos
++supports). Values are a starting point: calibrate them against browser TTLB
++in a control run, because the reward d/(d+5*ttlb) only separates CDNs when
++TTLB differs by tens to hundreds of milliseconds.
++
++The ground truth is written next to the manifest so results can be scored
++against the best CDN of each player (regret).
++
++    python3 scripts/netchaos_profiles.py --clients 6 \
++        --output manifests/per-client-netchaos.yaml
++    python3 scripts/multi_client.py --strategy ucb1_client --clients 6 \
++        --seconds 300 --fault-manifest manifests/per-client-netchaos.yaml
++"""
++
++import argparse
++import json
++from pathlib import Path
++
++CDNS = ("cdn-1", "cdn-2", "cdn-3")
++
++
++def delay_matrix(clients, delays):
++    """matrix[i][j] = one-way delay in ms from CDN j+1 to player i+1."""
++    k = len(CDNS)
++    return [[delays[(j - i) % k] for j in range(k)] for i in range(clients)]
++
++
++def render(matrix):
++    header = (
++        "# Generated by scripts/netchaos_profiles.py; one rule per (CDN, player).\n"
++        "# Players are selected by the steering-client-index label set by multi_client.py.\n"
++    )
++    docs = []
++    for i, row in enumerate(matrix, start=1):
++        for cdn, delay in zip(CDNS, row):
++            docs.append(
++                "apiVersion: net-chaos-simulator.pafev.dev/v1\n"
++                "kind: NetworkChaos\n"
++                "metadata:\n"
++                f"  name: content-steering-{cdn}-client{i}-delay\n"
++                "  namespace: default\n"
++                "spec:\n"
++                "  sourceSelector:\n"
++                f"    name: {cdn}-edge-1\n"
++                "  targetPodSelector:\n"
++                "    labels:\n"
++                "      matchLabels:\n"
++                f"        steering-client-index: \"{i}\"\n"
++                f"  delay: {delay}ms\n"
++            )
++    return header + "---\n".join(docs)
++
++
++def positive_int(value):
++    value = int(value)
++    if value < 1:
++        raise argparse.ArgumentTypeError("must be at least 1")
++    return value
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
++    parser.add_argument("--clients", type=positive_int, required=True)
++    parser.add_argument(
++        "--delays", default="20,120,220",
++        help="Three one-way delays in ms, best first (default: 20,120,220)",
++    )
++    parser.add_argument("--output", type=Path, required=True)
++    args = parser.parse_args()
++    delays = [int(v) for v in args.delays.split(",")]
++    if len(delays) != len(CDNS) or any(d < 0 for d in delays):
++        parser.error("--delays needs three non-negative integers")
++    if delays != sorted(delays):
++        parser.error("--delays must be ascending so the first value is the best CDN")
++
++    matrix = delay_matrix(args.clients, delays)
++    args.output.parent.mkdir(parents=True, exist_ok=True)
++    args.output.write_text(render(matrix))
++    truth = {
++        "delays_ms": {
++            str(i): dict(zip(CDNS, row)) for i, row in enumerate(matrix, start=1)
++        },
++        "best_cdn": {
++            str(i): CDNS[row.index(min(row))] for i, row in enumerate(matrix, start=1)
++        },
++    }
++    sidecar = args.output.with_suffix(".truth.json")
++    sidecar.write_text(json.dumps(truth, indent=2) + "\n")
++    print(f"{args.output} ({args.clients * len(CDNS)} rules), {sidecar}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/steering-server/src/app.py b/steering-server/src/app.py
+index b8207ef..8d7de63 100755
+--- a/steering-server/src/app.py
++++ b/steering-server/src/app.py
+@@ -10,7 +10,7 @@ import redis
+ from flask import Flask, jsonify, request
+ 
+ from dash_parser import DashParser
+-from policies import rank_pathways
++from policies import DEFAULT_PRIOR_STRENGTH, is_client_scoped, rank_pathways
+ 
+ PATHWAYS = ["cdn-1", "cdn-2", "cdn-3"]
+ 
+@@ -52,17 +52,24 @@ def create_app(connection=None):
+                 config = json.loads(raw_config)
+                 sequence = db.incr(f"run:{run_id}:sequence")
+                 db.expire(f"run:{run_id}:sequence", retention)
++                scoped = is_client_scoped(config["strategy"])
+                 pipe = db.pipeline()
+                 for pathway in PATHWAYS:
+                     pipe.hgetall(f"run:{run_id}:model:{pathway}")
++                if scoped:
++                    for pathway in PATHWAYS:
++                        pipe.hgetall(f"run:{run_id}:sid:{sid}:model:{pathway}")
+                 models = pipe.execute()
+-                stats = dict(zip(PATHWAYS, models))
++                n = len(PATHWAYS)
++                stats = dict(zip(PATHWAYS, models[:n]))
++                client_stats = dict(zip(PATHWAYS, models[n:])) if scoped else None
+                 buffer_ms = max(0.0, float(session.get("buffer_ms", 0)))
+                 context = [1.0, buffer_ms / (buffer_ms + 10000.0)]
+                 seed = hashlib.sha256(f"{config['seed']}:{sequence}".encode()).hexdigest()
+                 priority = rank_pathways(
+                     config["strategy"], PATHWAYS, stats,
+-                    context, random.Random(seed),
++                    context, random.Random(seed), client_stats=client_stats,
++                    prior_strength=float(config.get("client_prior_strength", DEFAULT_PRIOR_STRENGTH)),
+                 )
+                 decision_id = uuid.uuid4().hex
+                 decision = dict(
+@@ -71,6 +78,9 @@ def create_app(connection=None):
+                     priority=priority, preferred_pathway=priority[0],
+                     created_at=time.time(),
+                 )
++                if scoped:
++                    decision["client_observations"] = {
++                        p: float(client_stats[p].get("n", 0)) for p in PATHWAYS}
+                 pipe = db.pipeline()
+                 pipe.set(f"decision:{decision_id}", json.dumps(decision), ex=session_ttl)
+                 pipe.set(f"run:{run_id}:last_decision", json.dumps(decision), ex=retention)
+diff --git a/steering-server/src/policies.py b/steering-server/src/policies.py
+index 3a8aeff..530aa00 100644
+--- a/steering-server/src/policies.py
++++ b/steering-server/src/policies.py
+@@ -3,9 +3,18 @@
+ UCB1: Auer et al. (2002), exploration sqrt(2 log(t) / n).
+ LinUCB: Li et al. (WWW 2010), disjoint ridge models, alpha=1.
+ Context: intercept and pre-decision session buffer.
++
++Per-client ("<strategy>_client"): the same policies run on the client's own
++statistics blended with the shared run model. The shared model counts for at
++most `prior_strength` pseudo-observations per pathway, so a new client starts
++from the run-wide ranking and moves to its own evidence as it accumulates.
+ """
+ import math
+ 
++CLIENT_SUFFIX = "_client"
++DEFAULT_PRIOR_STRENGTH = 5.0
++_STAT_FIELDS = ("n", "reward_sum", "a00", "a01", "a11", "b0", "b1")
++
+ def _rank_fixed(pathways, stats, context, rng):
+     return list(pathways)
+ 
+@@ -22,7 +31,7 @@ def _rank_random(pathways, stats, context, rng):
+ 
+ 
+ def _mean_reward(stats):
+-    count = int(stats.get("n", 0))
++    count = float(stats.get("n", 0))
+     return float(stats.get("reward_sum", 0)) / count if count else float("inf")
+ 
+ 
+@@ -35,7 +44,7 @@ def _rank_epsilon_greedy(pathways, stats, context, rng):
+ 
+ def _rank_ucb1(pathways, stats, context, rng):
+     order = _shuffled_pathways(pathways, rng)
+-    counts = {p: int(stats.get(p, {}).get("n", 0)) for p in order}
++    counts = {p: float(stats.get(p, {}).get("n", 0)) for p in order}
+     total = max(1, sum(counts.values()))
+ 
+     def score(pathway):
+@@ -73,11 +82,34 @@ _POLICIES = {
+     "ucb1": _rank_ucb1,
+     "linucb": _rank_linucb,
+ }
+-STRATEGIES = set(_POLICIES)
++LEARNING = ("epsilon_greedy", "ucb1", "linucb")
++# Keep in sync with STRATEGIES in telemetry-service/src/store.py.
++STRATEGIES = set(_POLICIES) | {name + CLIENT_SUFFIX for name in LEARNING}
++
++
++def is_client_scoped(strategy):
++    return strategy.endswith(CLIENT_SUFFIX)
++
++
++def blend_stats(own, shared, prior_strength):
++    """Client statistics plus the shared model, capped at prior_strength observations."""
++    shared_n = float(shared.get("n", 0))
++    weight = min(1.0, prior_strength / shared_n) if shared_n > 0 else 0.0
++    return {f: float(own.get(f, 0)) + weight * float(shared.get(f, 0)) for f in _STAT_FIELDS}
++
+ 
++def rank_pathways(strategy, pathways, stats, context, rng,
++                  client_stats=None, prior_strength=DEFAULT_PRIOR_STRENGTH):
++    """Rank pathways using the run's strategy and explicit random generator.
+ 
+-def rank_pathways(strategy, pathways, stats, context, rng):
+-    """Rank pathways using the run's strategy and explicit random generator."""
++    `stats` is the shared run model per pathway. For "<strategy>_client" the
++    ranking uses `client_stats` (this session's own model) blended with it.
++    """
+     if strategy not in STRATEGIES:
+         raise ValueError("Unknown strategy")
++    if is_client_scoped(strategy):
++        client_stats = client_stats or {}
++        stats = {p: blend_stats(client_stats.get(p, {}), stats.get(p, {}), prior_strength)
++                 for p in pathways}
++        strategy = strategy[: -len(CLIENT_SUFFIX)]
+     return _POLICIES[strategy](pathways, stats, context, rng)
+diff --git a/telemetry-service/src/app.py b/telemetry-service/src/app.py
+index 56451a9..2aa712a 100644
+--- a/telemetry-service/src/app.py
++++ b/telemetry-service/src/app.py
+@@ -44,6 +44,7 @@ def register_session():
+         store.register_session(
+             data.get("run_id"), data.get("sid"), data.get("cid", ""),
+             data.get("strategy", "ucb1"), data.get("seed", 1),
++            data.get("client_prior_strength"),
+         )
+     except ValueError as error:
+         return jsonify(error=str(error)), 400
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index ae9e390..30ad67e 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -11,7 +11,10 @@ import redis
+ 
+ from cmcd import cmcd_value, extract_cmcd
+ PATHWAYS = ["cdn-1", "cdn-2", "cdn-3"]
+-STRATEGIES = {"fixed", "random", "epsilon_greedy", "ucb1", "linucb"}
++LEARNING = ("epsilon_greedy", "ucb1", "linucb")
++# Keep in sync with STRATEGIES in steering-server/src/policies.py.
++STRATEGIES = {"fixed", "random", *LEARNING, *(f"{name}_client" for name in LEARNING)}
++DEFAULT_CLIENT_PRIOR_STRENGTH = 5.0
+ IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+ RUN_TTL = int(os.getenv("RUN_TTL_SECONDS", "86400"))
+@@ -39,7 +42,8 @@ class TelemetryStore:
+     def ping(self):
+         return bool(self.redis.ping())
+ 
+-    def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1):
++    def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1,
++                         client_prior_strength=None):
+         if not all(isinstance(v, str) and IDENTIFIER.fullmatch(v) for v in (run_id, sid)):
+             raise ValueError("run_id and sid must contain 1-128 letters, digits, '_' or '-'")
+         if strategy not in STRATEGIES or type(seed) is not int:
+@@ -47,6 +51,11 @@ class TelemetryStore:
+         config = dict(strategy=strategy, seed=seed,
+                       policy_version=1, epsilon=0.2, linucb_alpha=1.0,
+                       ucb1_bonus="sqrt(2*ln(completed_observations)/arm_observations)")
++        if strategy.endswith("_client"):
++            strength = DEFAULT_CLIENT_PRIOR_STRENGTH if client_prior_strength is None else client_prior_strength
++            if not number(strength) or strength <= 0:
++                raise ValueError("client_prior_strength must be a positive number")
++            config["client_prior_strength"] = float(strength)
+         session_key, config_key = f"session:{sid}", f"run:{run_id}:config"
+         with self.redis.pipeline() as pipe:
+             while True:
+@@ -168,7 +177,12 @@ class TelemetryStore:
+                           hashlib.sha256(f"{url}|{event.get('ts')}".encode()).hexdigest())
+         seen_key = f"run:{run_id}:response:{sid}:{observation_id}"
+         model_key = f"run:{run_id}:model:{pathway}"
++        # Per-session model: used by the "<strategy>_client" policies and kept
++        # for every strategy so per-client behavior can be analyzed afterwards.
++        client_key = f"run:{run_id}:sid:{sid}:model:{pathway}"
+         x0, x1 = decision["context"]
++        update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
++                      a11=x1*x1, b0=reward*x0, b1=reward*x1)
+         with self.redis.pipeline() as pipe:
+             while True:
+                 try:
+@@ -177,11 +191,11 @@ class TelemetryStore:
+                         return "already_observed"
+                     pipe.multi()
+                     pipe.set(seen_key, decision_id, ex=RUN_TTL)
+-                    pipe.hincrby(model_key, "n", 1)
+-                    for field, value in dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+-                                             a11=x1*x1, b0=reward*x0, b1=reward*x1).items():
+-                        pipe.hincrbyfloat(model_key, field, value)
+-                    pipe.expire(model_key, RUN_TTL)
++                    for key in (model_key, client_key):
++                        pipe.hincrby(key, "n", 1)
++                        for field, value in update.items():
++                            pipe.hincrbyfloat(key, field, value)
++                        pipe.expire(key, RUN_TTL)
+                     pipe.set(f"run:{run_id}:last_feedback", time.time(), ex=RUN_TTL)
+                     self._audit(pipe, run_id, "learning_update", event, decision=decision,
+                                 pathway=pathway, reward=reward)
+@@ -200,6 +214,10 @@ class TelemetryStore:
+                 pipe.hgetall(f"run:{run_id}:{kind}:{pathway}")
+         pipe.hgetall(f"run:{run_id}:cmcd:session")
+         config, decision, last_feedback, *values = pipe.execute()
++        clients = {}
++        for key in self.redis.scan_iter(match=f"run:{run_id}:sid:*:model:*"):
++            sid, pathway = key[len(f"run:{run_id}:sid:"):].split(":model:")
++            clients.setdefault(sid, {})[pathway] = self.redis.hgetall(key)
+         return dict(
+             run_id=run_id, config=json.loads(config) if config else None,
+             last_decision=json.loads(decision) if decision else None,
+@@ -207,4 +225,5 @@ class TelemetryStore:
+             cdn=dict(zip(PATHWAYS, values[:3])),
+             cmcd=dict(zip(PATHWAYS + ["session"], values[3:6] + [values[9]])),
+             model=dict(zip(PATHWAYS, values[6:9])),
++            client_model=clients,
+         )
+diff --git a/tests/test_client_scope.py b/tests/test_client_scope.py
+new file mode 100644
+index 0000000..2be2ae1
+--- /dev/null
++++ b/tests/test_client_scope.py
+@@ -0,0 +1,118 @@
++import json
++import random
++from urllib.parse import parse_qs, urlsplit
++
++import policies
++import store as telemetry_store
++from policies import blend_stats, rank_pathways
++
++PATHS = ["cdn-1", "cdn-2", "cdn-3"]
++
++
++def decision(client, run="run", sid="a"):
++    data = client.get(f"/manifest.json?run_id={run}&sid={sid}").get_json()
++    return data, parse_qs(urlsplit(data["RELOAD-URI"]).query)["decision_id"][0]
++
++
++def report(token, sid="a", pathway="cdn-1", duration=100, sequence=0):
++    return dict(e="rr", sid=sid, sn=sequence, ts=123456, ot="v", rc=200, ttlb=duration, d=4000,
++                url=f"https://{pathway}.default.svc.cluster.local/video/seg-1.m4s?cs_decision={token}")
++
++
++def seed_model(db, key, means, n):
++    for path, mean in means.items():
++        db.hset(f"{key}:{path}", mapping={"n": n, "reward_sum": mean * n, "a00": n, "a01": 0,
++                                           "a11": 0, "b0": mean * n, "b1": 0})
++
++
++def test_blend_caps_shared_evidence_at_prior_strength():
++    shared = {"n": 20, "reward_sum": 18, "a00": 20, "a01": 0, "a11": 0, "b0": 18, "b1": 0}
++    blended = blend_stats({}, shared, 5.0)
++    assert blended["n"] == 5 and abs(blended["reward_sum"] - 4.5) < 1e-9
++    small = blend_stats({"n": 2, "reward_sum": 1}, {"n": 2, "reward_sum": 2}, 5.0)
++    assert small["n"] == 4 and small["reward_sum"] == 3  # small shared model counts in full
++    assert blend_stats({"n": 3, "reward_sum": 1}, {}, 5.0)["n"] == 3  # nothing to blend
++
++
++def test_strategy_sets_match_between_services():
++    assert policies.STRATEGIES == telemetry_store.STRATEGIES
++    assert "ucb1_client" in policies.STRATEGIES and "fixed_client" not in policies.STRATEGIES
++
++
++def stats(mean, n):
++    """Sufficient statistics for n observations of the same reward at context [1, 0]."""
++    return {"n": n, "reward_sum": mean * n, "a00": n, "a01": 0, "a11": 0, "b0": mean * n, "b1": 0}
++
++
++def firsts(strategy, shared, own):
++    return [rank_pathways(strategy, PATHS, shared, [1.0, 0.0], random.Random(seed),
++                          client_stats=own)[0] for seed in range(40)]
++
++
++def test_new_client_follows_run_ranking_then_own_evidence_takes_over():
++    shared = {"cdn-1": stats(0.9, 20), "cdn-2": stats(0.5, 20), "cdn-3": stats(0.4, 20)}
++    own = {"cdn-1": stats(0.2, 30), "cdn-2": stats(0.97, 30), "cdn-3": stats(0.2, 30)}
++    for strategy in ("ucb1_client", "linucb_client"):
++        assert set(firsts(strategy, shared, {})) == {"cdn-1"}  # cold start = run ranking
++        assert set(firsts(strategy, shared, own)) == {"cdn-2"}  # own evidence wins
++    # epsilon-greedy explores 20% of the time by design
++    assert firsts("epsilon_greedy_client", shared, {}).count("cdn-1") >= 28
++    assert firsts("epsilon_greedy_client", shared, own).count("cdn-2") >= 28
++
++
++def test_each_session_ranks_from_its_own_model(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1_client")
++    store.register_session("run", "b", strategy="ucb1_client")
++    seed_model(db, "run:run:model", {"cdn-1": 0.9, "cdn-2": 0.5, "cdn-3": 0.4}, 20)
++    seed_model(db, "run:run:sid:a:model", {"cdn-1": 0.2, "cdn-2": 0.97, "cdn-3": 0.2}, 30)
++    first_a, _ = decision(client, sid="a")
++    first_b, _ = decision(client, sid="b")
++    assert first_a["PATHWAY-PRIORITY"][0] == "cdn-2"
++    assert first_b["PATHWAY-PRIORITY"][0] == "cdn-1"
++    logged = json.loads(db.get(f"run:run:last_decision"))
++    assert logged["client_observations"] == {"cdn-1": 0.0, "cdn-2": 0.0, "cdn-3": 0.0}
++
++
++def test_global_strategy_ignores_the_session_model(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1")
++    seed_model(db, "run:run:model", {"cdn-1": 0.9, "cdn-2": 0.5, "cdn-3": 0.4}, 20)
++    seed_model(db, "run:run:sid:a:model", {"cdn-1": 0.2, "cdn-2": 0.97, "cdn-3": 0.2}, 30)
++    assert decision(client, sid="a")[0]["PATHWAY-PRIORITY"][0] == "cdn-1"
++
++
++def test_feedback_updates_shared_and_only_that_sessions_model(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1_client")
++    store.register_session("run", "b", strategy="ucb1_client")
++    _, token = decision(client, sid="a")
++    assert store.record_cmcd_event(report(token, pathway="cdn-2")) == "learned"
++    assert store.record_cmcd_event(report(token, pathway="cdn-2")) == "already_observed"
++    assert db.hget("run:run:model:cdn-2", "n") == "1"
++    assert db.hget("run:run:sid:a:model:cdn-2", "n") == "1"
++    assert db.hget("run:run:sid:a:model:cdn-2", "reward_sum") == db.hget("run:run:model:cdn-2", "reward_sum")
++    assert not db.exists("run:run:sid:b:model:cdn-2")
++    state = store.get_state("run")
++    assert list(state["client_model"]) == ["a"] and state["client_model"]["a"]["cdn-2"]["n"] == "1"
++
++
++def test_client_strategy_registration_and_prior_strength(services):
++    _, _, store = services
++    store.register_session("run", "a", strategy="ucb1_client", client_prior_strength=2)
++    assert store.get_state("run")["config"]["client_prior_strength"] == 2.0
++    try:
++        store.register_session("run", "b", strategy="ucb1_client", client_prior_strength=3)
++    except ValueError:
++        pass
++    else:
++        raise AssertionError("different prior strength must be a different run")
++    for bad in (0, -1, True, "5"):
++        try:
++            store.register_session(f"bad{abs(hash(str(bad)))}", "c", strategy="linucb_client",
++                                   client_prior_strength=bad)
++        except ValueError:
++            continue
++        raise AssertionError(f"{bad!r} accepted")
++    store.register_session("plain", "d", strategy="ucb1")
++    assert "client_prior_strength" not in store.get_state("plain")["config"]

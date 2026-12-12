@@ -3,8 +3,17 @@
 UCB1: Auer et al. (2002), exploration sqrt(2 log(t) / n).
 LinUCB: Li et al. (WWW 2010), disjoint ridge models, alpha=1.
 Context: intercept and pre-decision session buffer.
+
+Per-client ("<strategy>_client"): the same policies run on the client's own
+statistics blended with the shared run model. The shared model counts for at
+most `prior_strength` pseudo-observations per pathway, so a new client starts
+from the run-wide ranking and moves to its own evidence as it accumulates.
 """
 import math
+
+CLIENT_SUFFIX = "_client"
+DEFAULT_PRIOR_STRENGTH = 5.0
+_STAT_FIELDS = ("n", "reward_sum", "a00", "a01", "a11", "b0", "b1")
 
 def _rank_fixed(pathways, stats, context, rng):
     return list(pathways)
@@ -22,7 +31,7 @@ def _rank_random(pathways, stats, context, rng):
 
 
 def _mean_reward(stats):
-    count = int(stats.get("n", 0))
+    count = float(stats.get("n", 0))
     return float(stats.get("reward_sum", 0)) / count if count else float("inf")
 
 
@@ -35,7 +44,7 @@ def _rank_epsilon_greedy(pathways, stats, context, rng):
 
 def _rank_ucb1(pathways, stats, context, rng):
     order = _shuffled_pathways(pathways, rng)
-    counts = {p: int(stats.get(p, {}).get("n", 0)) for p in order}
+    counts = {p: float(stats.get(p, {}).get("n", 0)) for p in order}
     total = max(1, sum(counts.values()))
 
     def score(pathway):
@@ -73,11 +82,34 @@ _POLICIES = {
     "ucb1": _rank_ucb1,
     "linucb": _rank_linucb,
 }
-STRATEGIES = set(_POLICIES)
+LEARNING = ("epsilon_greedy", "ucb1", "linucb")
+# Keep in sync with STRATEGIES in telemetry-service/src/store.py.
+STRATEGIES = set(_POLICIES) | {name + CLIENT_SUFFIX for name in LEARNING}
 
 
-def rank_pathways(strategy, pathways, stats, context, rng):
-    """Rank pathways using the run's strategy and explicit random generator."""
+def is_client_scoped(strategy):
+    return strategy.endswith(CLIENT_SUFFIX)
+
+
+def blend_stats(own, shared, prior_strength):
+    """Client statistics plus the shared model, capped at prior_strength observations."""
+    shared_n = float(shared.get("n", 0))
+    weight = min(1.0, prior_strength / shared_n) if shared_n > 0 else 0.0
+    return {f: float(own.get(f, 0)) + weight * float(shared.get(f, 0)) for f in _STAT_FIELDS}
+
+
+def rank_pathways(strategy, pathways, stats, context, rng,
+                  client_stats=None, prior_strength=DEFAULT_PRIOR_STRENGTH):
+    """Rank pathways using the run's strategy and explicit random generator.
+
+    `stats` is the shared run model per pathway. For "<strategy>_client" the
+    ranking uses `client_stats` (this session's own model) blended with it.
+    """
     if strategy not in STRATEGIES:
         raise ValueError("Unknown strategy")
+    if is_client_scoped(strategy):
+        client_stats = client_stats or {}
+        stats = {p: blend_stats(client_stats.get(p, {}), stats.get(p, {}), prior_strength)
+                 for p in pathways}
+        strategy = strategy[: -len(CLIENT_SUFFIX)]
     return _POLICIES[strategy](pathways, stats, context, rng)

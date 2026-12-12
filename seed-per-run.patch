@@ -1,0 +1,57 @@
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -7,6 +7,7 @@
+ import json
+ from pathlib import Path
+ import re
++import secrets
+ import socket
+ import statistics
+ import subprocess
+@@ -491,6 +492,7 @@
+ 
+ def observe(playwright, args, strategy, output, warmup=None):
+     run_id = f"multi-{strategy}-{uuid.uuid4().hex}"
++    seed = args.seed if args.seed is not None else secrets.randbelow(2**31 - 1) + 1
+     directory = output / run_id
+     directory.mkdir()
+     browsers = [
+@@ -658,6 +660,7 @@
+             query = {
+                 "run_id": run_id,
+                 "strategy": strategy,
++                "seed": seed,
+                 "mpd": args.mpd,
+             }
+             if role == "modified":
+@@ -863,6 +866,7 @@
+         summary = {
+             "run_id": run_id,
+             "strategy": strategy,
++            "seed": seed,
+             "sessions": sessions,
+             "configuration": {
+                 k: v
+@@ -960,6 +964,11 @@
+         help="Reward the modified player claims for successful target-CDN video responses",
+     )
+     parser.add_argument(
++        "--seed",
++        type=int,
++        help="Seed of the policy random stream; default: a new random seed for every run",
++    )
++    parser.add_argument(
+         "--replicate",
+         type=int,
+         default=1,
+--- a/client/assets/js/main.js
++++ b/client/assets/js/main.js
+@@ -59,7 +59,7 @@
+     strategy: byId("strategy").value,
+     sid: newId(),
+     cid: new URL(byId("manifest").value, location.href).href,
+-    seed: 1,
++    seed: Number.parseInt(query.get("seed"), 10) || 1,
+   };
+   const contentId = new URL(session.cid).pathname;
+   byId("session-id").textContent = session.sid;

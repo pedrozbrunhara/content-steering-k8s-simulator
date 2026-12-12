@@ -59,10 +59,13 @@ The packaged MPD names the three CDN services and CSS directly. A dash-client po
 | `epsilon_greedy` | Sample means, epsilon 0.2 and exploration of new arms |
 | `ucb1` | `mean + sqrt(2 log(total) / observations)` |
 | `linucb` | Disjoint ridge models, initial identity and alpha 1 |
+| `ucb1_client`, `epsilon_greedy_client`, `linucb_client` | The same policies per player (`sid`): the player's own statistics blended with the run model, which counts for at most `client_prior_strength` observations (default 5) |
 
 The first session defines the run's strategy and seed; conflicting records are rejected. The seed controls the RNG for decisions, but report ordering and network scheduling must also be recorded for complete reproduction.
 
 Each valid video segment attempt with `e=rr`, session, and decision trains the requested URL's CDN, once per CMCD report. A response of `rc=0` or HTTP error 4xx/5xx receives zero reward. For a 2xx response, the reward is `d/(d+5×ttlb)`, using media duration `d` and download time `ttlb` in milliseconds. The factor 5 increases sensitivity to delivery-time differences; it is an experiment parameter, not a CMCD standard. A successful fallback CDN receives its own reward; no previous stall is attributed to it. The result is a limited indicator of media delivery capacity, not the session's observed QoE. This is a simulator choice, not a formula prescribed by CMCD or Content Steering.
+
+With the `_client` strategies each player gets its own ranking. Every correlated response also trains a per-session model (`run:<id>:sid:<sid>:model:<pathway>`, kept for every strategy and exposed as `client_model` in `/v1/state/<run_id>`). A new player starts from the run-wide ranking and moves to its own evidence as it accumulates; the shared model is capped, so it never outweighs what the player has measured. `fixed` and `random` have no per-client variant.
 
 LinUCB uses the context `[1, buffer_ms / (buffer_ms + 10000)]`, captured prior to the decision. `RELOAD-URI` carries the private `decision_id`, which the client copies to `cs_decision` in the media URL. These parameters serve simulator correlation and are not CMCD fields.
 

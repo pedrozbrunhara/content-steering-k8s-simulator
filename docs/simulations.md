@@ -69,6 +69,27 @@ only by the runner, not by CSS policy.
 
 For the 10-player attack experiment and matched controls, see [risk-matrix.md](risk-matrix.md).
 
+## Per-player CDN profiles
+
+The default NetChaos manifest delays each CDN the same way for every player, so
+one ranking is optimal for everyone and per-client ranking cannot help.
+`scripts/netchaos_profiles.py` generates one rule per (CDN, player) selecting
+players by the `steering-client-index` label, with the delay list rotated per
+player so each CDN has the same average delay across players:
+
+```sh
+.venv/bin/python scripts/netchaos_profiles.py --clients 6 \
+  --output manifests/per-client-netchaos.yaml
+.venv/bin/python scripts/multi_client.py --strategy linucb_client --clients 6 \
+  --seconds 300 --fault-manifest manifests/per-client-netchaos.yaml
+```
+
+The generator also writes `per-client-netchaos.truth.json` (delay and best CDN
+per player) to score results as regret. The delays are one-way and a starting
+point: calibrate them in a control run, since the reward `d/(d+5×ttlb)` only
+separates CDNs when TTLB differs by tens to hundreds of milliseconds. Compare
+`ucb1`/`linucb` with their `_client` variants on the same manifest.
+
 ## Read and plot results
 
 Each invocation writes `results/<output>/<timestamp>/<run_id>/`. The useful
