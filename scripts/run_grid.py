@@ -11,7 +11,12 @@
   to <output>-flagged/ and repeated, up to --max-attempts times.
 * Prior ablation: --prior-strengths 0 5 runs every *_client strategy once per
   prior value (0 disables the shared prior); other strategies run once.
-* Resumable: finished (replicate, strategy, prior) runs are kept in
+* Context ablation: --context-modes decision segment none runs every linucb* strategy once per
+  mode (decision = current behaviour, segment = buffer of each segment, none = no buffer,
+  rich = buffer, recent ttlb per CDN, throughput and bitrate).
+* Reward: --reward-mode qoe or qoe_ttlb (with --qoe-weight) trains every run of the grid
+  with a QoE-based reward; use a separate --output per reward mode to compare them.
+* Resumable: finished (replicate, strategy, prior, mode) runs are kept in
   <output>/grid-progress.jsonl. Run the same command again to continue.
 
 It refuses to start when the video has irregular segment durations, because the
@@ -37,6 +42,8 @@ STRATEGIES = (
     "ucb1", "linucb", "epsilon_greedy",
     "ucb1_client", "linucb_client", "epsilon_greedy_client",
 )
+# Not part of the default sets above; choose it explicitly.
+NEURAL = ("neural_linear",)
 CDN_PODS = ("cdn-1-edge-1", "cdn-2-edge-1", "cdn-3-edge-1")
 MPD_NS = {"d": "urn:mpeg:dash:schema:mpd:2011"}
 
@@ -118,27 +125,30 @@ def preflight(args):
 # ------------------------------------------------------------------ helpers
 
 
-def configurations(strategies, priors):
-    """(strategy, prior) pairs; only *_client strategies are repeated for each prior."""
+def configurations(strategies, priors, modes=None):
+    """(strategy, prior, mode) triples.
+
+    *_client strategies are repeated for each prior and linucb* strategies for each context mode.
+    """
     configs = []
     for strategy in strategies:
-        if priors and strategy.endswith("_client"):
-            configs += [(strategy, prior) for prior in priors]
-        else:
-            configs.append((strategy, None))
+        strategy_priors = priors if priors and strategy.endswith("_client") else [None]
+        strategy_modes = modes if modes and strategy.startswith("linucb") else [None]
+        configs += [(strategy, prior, mode) for prior in strategy_priors for mode in strategy_modes]
     return configs
 
 
-def label(strategy, prior):
-    return strategy if prior is None else f"{strategy} (prior {prior:g})"
+def label(strategy, prior, mode=None):
+    text = strategy if prior is None else f"{strategy} (prior {prior:g})"
+    return text if mode is None else f"{text} [context {mode}]"
 
 
 def plan(configs, replicates):
-    """(replicate, strategy, prior) triples; the first configuration rotates each replicate."""
+    """(replicate, strategy, prior, mode) tuples; the first configuration rotates each replicate."""
     items = []
     for replicate in range(1, replicates + 1):
         shift = (replicate - 1) % len(configs)
-        items += [(replicate, s, p) for s, p in configs[shift:] + configs[:shift]]
+        items += [(replicate, *config) for config in configs[shift:] + configs[:shift]]
     return items
 
 
@@ -159,7 +169,7 @@ def cleanup(context):
     kube(context, "delete", "pod", "-l", "app=dash-client", "--ignore-not-found", check=False, quiet=True)
 
 
-def execute(args, strategy, prior, skip_warmup):
+def execute(args, strategy, prior, mode, skip_warmup):
     """Run one experiment. Returns (summary_path, error_message)."""
     output = ROOT / args.output
     before = summaries(output)
@@ -170,6 +180,12 @@ def execute(args, strategy, prior, skip_warmup):
     ]
     if prior is not None:
         command += ["--client-prior-strength", str(prior)]
+    if mode is not None:
+        command += ["--context-mode", mode]
+    if args.reward_mode is not None:
+        command += ["--reward-mode", args.reward_mode]
+    if args.qoe_weight is not None:
+        command += ["--qoe-weight", str(args.qoe_weight)]
     if skip_warmup:
         command.append("--skip-warmup")
     result = subprocess.run(command, cwd=ROOT)
@@ -184,9 +200,15 @@ def execute(args, strategy, prior, skip_warmup):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(STRATEGIES))
+    parser.add_argument("--strategies", nargs="+", choices=STRATEGIES + NEURAL, default=list(STRATEGIES))
     parser.add_argument("--prior-strengths", nargs="+", type=float,
                         help="Run each *_client strategy once per value (0 disables the shared prior)")
+    parser.add_argument("--context-modes", nargs="+", choices=("decision", "segment", "none", "rich"),
+                        help="Run each linucb* strategy once per LinUCB context mode")
+    parser.add_argument("--reward-mode", choices=("ttlb", "qoe", "qoe_ttlb"),
+                        help="Segment reward for every run (default: ttlb, d/(d+5*ttlb))")
+    parser.add_argument("--qoe-weight", type=float,
+                        help="Weight of the QoE term with --reward-mode qoe_ttlb (default 0.5)")
     parser.add_argument("--replicates", type=int, default=3)
     parser.add_argument("--clients", type=int, default=6)
     parser.add_argument("--seconds", type=int, default=300)
@@ -212,6 +234,12 @@ def main():
         if not any(s.endswith("_client") for s in args.strategies):
             parser.error("--prior-strengths needs at least one *_client strategy")
         args.prior_strengths = list(dict.fromkeys(args.prior_strengths))
+    if args.qoe_weight is not None and (args.reward_mode != "qoe_ttlb" or not 0 <= args.qoe_weight <= 1):
+        parser.error("--qoe-weight needs --reward-mode qoe_ttlb and a value in [0, 1]")
+    if args.context_modes:
+        if not any(s.startswith("linucb") for s in args.strategies):
+            parser.error("--context-modes needs at least one linucb strategy")
+        args.context_modes = list(dict.fromkeys(args.context_modes))
 
     errors = preflight(args)
     if errors:
@@ -220,15 +248,20 @@ def main():
 
     output = ROOT / args.output
     flagged_root = ROOT / f"{args.output}-flagged"
-    items = plan(configurations(list(args.strategies), args.prior_strengths), args.replicates)
+    items = plan(configurations(list(args.strategies), args.prior_strengths, args.context_modes), args.replicates)
     if args.dry_run:
-        print(f"{len(items)} runs, output {args.output}, CDN caches re-warmed every {args.rewarm_every} runs")
-        for number, (replicate, strategy, prior) in enumerate(items, 1):
-            print(f"{number:3d}. replicate {replicate}  {label(strategy, prior)}")
+        print(f"{len(items)} runs, output {args.output}, reward {args.reward_mode or 'ttlb'}, "
+              f"CDN caches re-warmed every {args.rewarm_every} runs")
+        for number, (replicate, strategy, prior, mode) in enumerate(items, 1):
+            print(f"{number:3d}. replicate {replicate}  {label(strategy, prior, mode)}")
         return 0
 
     output.mkdir(parents=True, exist_ok=True)
     config = {"clients": args.clients, "seconds": args.seconds, "fault_manifest": args.fault_manifest}
+    if args.reward_mode not in (None, "ttlb"):  # absent key = ttlb, so older grids still resume
+        config["reward_mode"] = args.reward_mode
+        if args.reward_mode == "qoe_ttlb":
+            config["qoe_weight"] = 0.5 if args.qoe_weight is None else args.qoe_weight
     config_file = output / "grid-config.json"
     if config_file.exists() and json.loads(config_file.read_text()) != config:
         print(f"{config_file} holds a different configuration; use another --output", file=sys.stderr)
@@ -240,22 +273,22 @@ def main():
     if progress_file.exists():
         for line in progress_file.read_text().splitlines():
             record = json.loads(line)
-            done.add((record["replicate"], record["strategy"], record.get("prior")))
+            done.add((record["replicate"], record["strategy"], record.get("prior"), record.get("context_mode")))
 
     pending = [item for item in items if item not in done]
     log(f"{len(items)} runs planned, {len(items) - len(pending)} already done, {len(pending)} to go")
     failed, durations, since_warm = [], [], args.rewarm_every
     try:
-        for index, (replicate, strategy, prior) in enumerate(pending, 1):
+        for index, (replicate, strategy, prior, mode) in enumerate(pending, 1):
             for attempt in range(1, args.max_attempts + 1):
                 if since_warm >= args.rewarm_every:
                     recreate_cdns(args.context)
                     since_warm = 0
                 warm = since_warm == 0
-                log(f"run {index}/{len(pending)}: replicate {replicate}, {label(strategy, prior)}, "
+                log(f"run {index}/{len(pending)}: replicate {replicate}, {label(strategy, prior, mode)}, "
                     f"attempt {attempt}{'' if warm else ' (reusing warm cache)'}")
                 started = time.monotonic()
-                summary_path, error = execute(args, strategy, prior, skip_warmup=not warm)
+                summary_path, error = execute(args, strategy, prior, mode, skip_warmup=not warm)
                 since_warm += 1
                 problems = []
                 if summary_path and error is None:
@@ -273,11 +306,11 @@ def main():
                     shutil.move(str(run_dir), str(flagged_root / run_dir.name))
                     log(f"  moved to {flagged_root.relative_to(ROOT)}/{run_dir.name}")
             else:
-                failed.append((replicate, strategy, prior, error))
+                failed.append((replicate, strategy, prior, mode, error))
                 continue
             durations.append(time.monotonic() - started)
             with progress_file.open("a") as handle:
-                handle.write(json.dumps({"replicate": replicate, "strategy": strategy, "prior": prior,
+                handle.write(json.dumps({"replicate": replicate, "strategy": strategy, "prior": prior, "context_mode": mode,
                                          "run": str(summary_path.parent.relative_to(ROOT))}) + "\n")
             remaining = len(pending) - index
             eta = timedelta(seconds=int(remaining * sum(durations) / len(durations)))
@@ -293,8 +326,8 @@ def main():
         return 3
 
     log(f"finished: {len(pending) - len(failed)} ok, {len(failed)} failed")
-    for replicate, strategy, prior, error in failed:
-        log(f"  FAILED replicate {replicate} {label(strategy, prior)}: {error}")
+    for replicate, strategy, prior, mode, error in failed:
+        log(f"  FAILED replicate {replicate} {label(strategy, prior, mode)}: {error}")
     print(f"\nAnalyse with:  python3 scripts/regret_report.py {args.output}")
     return 1 if failed else 0
 

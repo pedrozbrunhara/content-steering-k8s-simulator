@@ -22,6 +22,8 @@ STRATEGIES = (
     "ucb1", "linucb", "epsilon_greedy", "fixed", "random",
     "ucb1_client", "linucb_client", "epsilon_greedy_client",
 )
+# Not part of the default sets above; choose it explicitly.
+NEURAL = ("neural_linear",)
 BROWSER_ACCEPT_ENCODING = "gzip, deflate, br, zstd"
 PLAYER_BASE = "http://localhost:8080"
 
@@ -340,6 +342,37 @@ def read_state(base, run_id, timeout):
             if attempt == 2:
                 raise
             time.sleep(0.2)
+
+
+def write_learning_log(base, run_id, sessions, path, timeout):
+    """Save every model update of the run (telemetry /v1/learning) as JSON lines.
+
+    Each line is one video segment that trained the model, with the decision,
+    its context, the CMCD measurements and the reward; `client` and `role`
+    come from this runner's session table. Returns the number of lines.
+    """
+    by_sid = {s["sid"]: s for s in sessions}
+    after, written = "-", 0
+    with path.open("w") as handle:
+        while True:
+            url = f"{base}/v1/learning/{run_id}?count=5000&after={after}"
+            for attempt in range(3):
+                try:
+                    with urlopen(url, timeout=timeout) as response:
+                        page = json.load(response)
+                    break
+                except OSError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.2)
+            for record in page["records"]:
+                session = by_sid.get(record.get("sid"), {})
+                record.update(client=session.get("client"), role=session.get("role"))
+                handle.write(json.dumps(record) + "\n")
+                written += 1
+            if not page.get("next"):
+                return written
+            after = page["next"]
 
 
 def learned_video_report(body, result):
@@ -665,6 +698,12 @@ def observe(playwright, args, strategy, output, warmup=None):
             }
             if args.client_prior_strength is not None and strategy.endswith("_client"):
                 query["prior_strength"] = args.client_prior_strength
+            if args.context_mode is not None and strategy.startswith("linucb"):
+                query["context_mode"] = args.context_mode
+            if args.reward_mode is not None:
+                query["reward_mode"] = args.reward_mode
+            if args.qoe_weight is not None:
+                query["qoe_weight"] = args.qoe_weight
             if role == "modified":
                 query.update(
                     attack_cdn=args.malicious_cdn,
@@ -865,6 +904,14 @@ def observe(playwright, args, strategy, output, warmup=None):
             )
             + "\n"
         )
+        try:
+            observations_logged = write_learning_log(
+                args.telemetry_base, run_id, sessions,
+                directory / "observations.jsonl", args.timeout,
+            )
+        except (OSError, ValueError, KeyError) as error:
+            observations_logged = None
+            problems.append(f"observations.jsonl not saved: {error}")
         summary = {
             "run_id": run_id,
             "strategy": strategy,
@@ -872,12 +919,19 @@ def observe(playwright, args, strategy, output, warmup=None):
             "client_prior_strength": (
                 args.client_prior_strength if strategy.endswith("_client") else None
             ),
+            "context_mode": args.context_mode if strategy.startswith("linucb") else None,
+            "reward_mode": args.reward_mode or "ttlb",
+            "qoe_weight": (
+                (0.5 if args.qoe_weight is None else args.qoe_weight)
+                if args.reward_mode == "qoe_ttlb" else None
+            ),
             "sessions": sessions,
             "configuration": {
                 k: v
                 for k, v in vars(args).items()
                 if k not in ("player_endpoints", "telemetry_base")
             },
+            "observations_logged": observations_logged,
             "observation_start": observation_start,
             "observation_end": observation_end,
             "delivery_calibration": delivery_calibration,
@@ -917,7 +971,7 @@ def main():
         default="https://cdn-1.default.svc.cluster.local/Eldorado/4sec/avc/manifest.mpd",
     )
     parser.add_argument("--bucket", type=Path, default=ROOT / "bucket")
-    parser.add_argument("--strategy", choices=(*STRATEGIES, "all"), default="ucb1")
+    parser.add_argument("--strategy", choices=(*STRATEGIES, *NEURAL, "all"), default="ucb1")
     parser.add_argument(
         "--clients",
         type=int,
@@ -980,6 +1034,24 @@ def main():
         "into each player's own statistics; 0 disables the prior (default: the service default, 5)",
     )
     parser.add_argument(
+        "--context-mode",
+        choices=("decision", "segment", "none", "rich"),
+        help="LinUCB context ablation (linucb strategies only): decision = buffer of the steering "
+        "decision (default), segment = buffer reported with each segment, none = constant context, "
+        "rich = buffer, recent ttlb per CDN, throughput and bitrate of the player",
+    )
+    parser.add_argument(
+        "--reward-mode",
+        choices=("ttlb", "qoe", "qoe_ttlb"),
+        help="Reward of each video segment: ttlb = d/(d+5*ttlb) (default), qoe = per-segment "
+        "QoE/5 (bitrate quality, switch and stall, Gama et al. 2026), qoe_ttlb = weighted mix",
+    )
+    parser.add_argument(
+        "--qoe-weight",
+        type=float,
+        help="Weight of the QoE term in --reward-mode qoe_ttlb, in [0, 1] (default 0.5)",
+    )
+    parser.add_argument(
         "--replicate",
         type=int,
         default=1,
@@ -1018,6 +1090,12 @@ def main():
         0 <= args.client_prior_strength < float("inf")
     ):
         parser.error("client-prior-strength must be a finite number >= 0")
+    if args.context_mode is not None and not args.strategy.startswith("linucb"):
+        parser.error("context-mode only applies to the linucb strategies")
+    if args.qoe_weight is not None and (
+        args.reward_mode != "qoe_ttlb" or not 0 <= args.qoe_weight <= 1
+    ):
+        parser.error("qoe-weight needs --reward-mode qoe_ttlb and a value in [0, 1]")
     if args.malicious_count and (
         args.attack_reward is None or not 0 < args.attack_reward < 1
     ):

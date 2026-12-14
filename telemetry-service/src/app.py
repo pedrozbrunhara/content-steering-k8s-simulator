@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import socketserver
 import threading
 from collections import Counter
@@ -44,7 +45,8 @@ def register_session():
         store.register_session(
             data.get("run_id"), data.get("sid"), data.get("cid", ""),
             data.get("strategy", "ucb1"), data.get("seed", 1),
-            data.get("client_prior_strength"),
+            data.get("client_prior_strength"), data.get("context_mode"),
+            data.get("reward_mode"), data.get("qoe_weight"),
         )
     except ValueError as error:
         return jsonify(error=str(error)), 400
@@ -66,6 +68,18 @@ def cmcd_events():
         return jsonify(error="Each record needs sid, numeric ts and a supported e"), 400
     results = Counter(store.record_cmcd_event(event) for event in events)
     return jsonify(results=results)
+
+
+@app.get("/v1/learning/<run_id>")
+def learning_log(run_id):
+    after = request.args.get("after", "-")
+    if after != "-" and not re.fullmatch(r"\d+-\d+", after):
+        return jsonify(error="after must be a stream id"), 400
+    try:
+        count = min(5000, max(1, int(request.args.get("count", 1000))))
+    except ValueError:
+        return jsonify(error="count must be an integer"), 400
+    return jsonify(store.get_learning_log(run_id, after, count))
 
 
 @app.get("/v1/state/<run_id>")

@@ -1,0 +1,373 @@
+diff --git a/README.md b/README.md
+index dc5bf7e..f344ac7 100644
+--- a/README.md
++++ b/README.md
+@@ -69,7 +69,7 @@ Each valid video segment attempt with `e=rr`, session, and decision trains the r
+ 
+ With the `_client` strategies each player gets its own ranking. Every correlated response also trains a per-session model (`run:<id>:sid:<sid>:model:<pathway>`, kept for every strategy and exposed as `client_model` in `/v1/state/<run_id>`). A new player starts from the run-wide ranking and moves to its own evidence as it accumulates; the shared model is capped, so it never outweighs what the player has measured. `fixed` and `random` have no per-client variant.
+ 
+-LinUCB uses the context `[1, buffer_ms / (buffer_ms + 10000)]`, captured prior to the decision. `RELOAD-URI` carries the private `decision_id`, which the client copies to `cs_decision` in the media URL. These parameters serve simulator correlation and are not CMCD fields.
++LinUCB uses the context `[1, buffer_ms / (buffer_ms + 10000)]`, captured prior to the decision. With `--context-mode rich` it uses a 7-dimensional context instead, built by the CSS from the player's own measurements: `[1, buffer, ttlb_cdn-1, ttlb_cdn-2, ttlb_cdn-3, throughput, bitrate]`. Each `ttlb_<cdn>` is the session's moving average of video `ttlb` from that CDN (newest weight 0.3), scaled as `t/(t+500)`; throughput is the last `mtp` as `m/(m+100000)`; bitrate is the last `br` divided by 2500. A value the session has not measured yet is 0.5. The telemetry service keeps these measurements in the session hash, and LinUCB then stores its d-dimensional statistics as `A{i}_{j}` and `B{i}` in the model hashes. No evaluator label, such as the client index, enters this context. `RELOAD-URI` carries the private `decision_id`, which the client copies to `cs_decision` in the media URL. These parameters serve simulator correlation and are not CMCD fields.
+ 
+ Decisions remain available during the session (one hour by default). A delayed report still trains if the session and decision exist. Absence of a report does not imply failure nor does it yield zero reward. An unavailable Redis makes the CSS return fixed priority to preserve playback.
+ 
+diff --git a/docs/design.md b/docs/design.md
+index 9a3f5f3..5df843d 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -41,6 +41,15 @@ left out because it belongs to the session rather than to one CDN response.
+ `qoe_ttlb` mixes this with the delivery-time reward so CDNs that deliver the same
+ bitrate without stalls still differ by download time.
+ 
++### Rich context
++
++With `context_mode` `rich`, LinUCB (shared or per client) uses the player's own
++measurements at decision time: buffer, the recent video `ttlb` it saw from each
++CDN, its throughput estimate (`mtp`) and its current bitrate, all scaled to
++[0, 1]. The question it tests is whether one shared model can tell clients apart
++by what they measure, instead of keeping one model per client. A CDN a player
++has never used has a neutral 0.5 feature, so the first decisions still explore.
++
+ ## Interpreting results
+ 
+ The CSS trusts eligible client reports. A modified player can lie about the
+diff --git a/scripts/multi_client.py b/scripts/multi_client.py
+index 81cf164..7a16d0c 100644
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -1033,9 +1033,10 @@ def main():
+     )
+     parser.add_argument(
+         "--context-mode",
+-        choices=("decision", "segment", "none"),
++        choices=("decision", "segment", "none", "rich"),
+         help="LinUCB context ablation (linucb strategies only): decision = buffer of the steering "
+-        "decision (default), segment = buffer reported with each segment, none = constant context",
++        "decision (default), segment = buffer reported with each segment, none = constant context, "
++        "rich = buffer, recent ttlb per CDN, throughput and bitrate of the player",
+     )
+     parser.add_argument(
+         "--reward-mode",
+diff --git a/scripts/run_grid.py b/scripts/run_grid.py
+index c3b96c0..dd96f36 100644
+--- a/scripts/run_grid.py
++++ b/scripts/run_grid.py
+@@ -12,7 +12,8 @@
+ * Prior ablation: --prior-strengths 0 5 runs every *_client strategy once per
+   prior value (0 disables the shared prior); other strategies run once.
+ * Context ablation: --context-modes decision segment none runs every linucb* strategy once per
+-  mode (decision = current behaviour, segment = buffer of each segment, none = no buffer).
++  mode (decision = current behaviour, segment = buffer of each segment, none = no buffer,
++  rich = buffer, recent ttlb per CDN, throughput and bitrate).
+ * Reward: --reward-mode qoe or qoe_ttlb (with --qoe-weight) trains every run of the grid
+   with a QoE-based reward; use a separate --output per reward mode to compare them.
+ * Resumable: finished (replicate, strategy, prior, mode) runs are kept in
+@@ -200,7 +201,7 @@ def main():
+     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(STRATEGIES))
+     parser.add_argument("--prior-strengths", nargs="+", type=float,
+                         help="Run each *_client strategy once per value (0 disables the shared prior)")
+-    parser.add_argument("--context-modes", nargs="+", choices=("decision", "segment", "none"),
++    parser.add_argument("--context-modes", nargs="+", choices=("decision", "segment", "none", "rich"),
+                         help="Run each linucb* strategy once per LinUCB context mode")
+     parser.add_argument("--reward-mode", choices=("ttlb", "qoe", "qoe_ttlb"),
+                         help="Segment reward for every run (default: ttlb, d/(d+5*ttlb))")
+diff --git a/steering-server/src/app.py b/steering-server/src/app.py
+index fdfb168..881d79f 100644
+--- a/steering-server/src/app.py
++++ b/steering-server/src/app.py
+@@ -10,7 +10,7 @@ import redis
+ from flask import Flask, jsonify, request
+ 
+ from dash_parser import DashParser
+-from policies import DEFAULT_PRIOR_STRENGTH, is_client_scoped, rank_pathways
++from policies import DEFAULT_PRIOR_STRENGTH, RICH_FEATURES, is_client_scoped, rank_pathways, rich_context
+ 
+ PATHWAYS = ["cdn-1", "cdn-2", "cdn-3"]
+ 
+@@ -66,6 +66,8 @@ def create_app(connection=None):
+                 buffer_ms = max(0.0, float(session.get("buffer_ms", 0)))
+                 if config.get("context_mode") == "none":
+                     context = [1.0, 0.0]  # ablation: no buffer information
++                elif config.get("context_mode") == "rich":
++                    context = rich_context(session, buffer_ms)
+                 else:
+                     context = [1.0, buffer_ms / (buffer_ms + 10000.0)]
+                 seed = hashlib.sha256(f"{config['seed']}:{sequence}".encode()).hexdigest()
+@@ -81,6 +83,8 @@ def create_app(connection=None):
+                     priority=priority, preferred_pathway=priority[0],
+                     created_at=time.time(),
+                 )
++                if config.get("context_mode") == "rich":
++                    decision["context_features"] = list(RICH_FEATURES)
+                 if scoped:
+                     decision["client_observations"] = {
+                         p: float(client_stats[p].get("n", 0)) for p in PATHWAYS}
+diff --git a/steering-server/src/policies.py b/steering-server/src/policies.py
+index 530aa00..7a08946 100644
+--- a/steering-server/src/policies.py
++++ b/steering-server/src/policies.py
+@@ -2,7 +2,8 @@
+ 
+ UCB1: Auer et al. (2002), exploration sqrt(2 log(t) / n).
+ LinUCB: Li et al. (WWW 2010), disjoint ridge models, alpha=1.
+-Context: intercept and pre-decision session buffer.
++Context: intercept and pre-decision session buffer, or with context_mode "rich"
++the d-dimensional vector of RICH_FEATURES (see rich_context).
+ 
+ Per-client ("<strategy>_client"): the same policies run on the client's own
+ statistics blended with the shared run model. The shared model counts for at
+@@ -14,6 +15,37 @@ import math
+ CLIENT_SUFFIX = "_client"
+ DEFAULT_PRIOR_STRENGTH = 5.0
+ _STAT_FIELDS = ("n", "reward_sum", "a00", "a01", "a11", "b0", "b1")
++PATHWAYS = ("cdn-1", "cdn-2", "cdn-3")
++# Context of context_mode "rich", every feature in [0, 1] and measured by the
++# player itself (no evaluator labels). A feature the session has not measured
++# yet is 0.5, the middle of its range.
++RICH_FEATURES = ("bias", "buffer", *(f"ttlb_{p}" for p in PATHWAYS), "throughput", "bitrate")
++TTLB_SCALE_MS = 500.0  # ttlb/(ttlb+500): 0.5 at 500 ms
++THROUGHPUT_SCALE_KBPS = 100000.0  # mtp/(mtp+100000)
++MAX_BITRATE_KBPS = 2500.0  # highest video bitrate of the packaged MPD
++
++
++def _saturate(raw, scale):
++    try:
++        value = float(raw)
++    except (TypeError, ValueError):
++        return 0.5
++    return value / (value + scale) if value >= 0 and value == value else 0.5
++
++
++def rich_context(session, buffer_ms):
++    """Decision-time context from the session's own measurements (telemetry writes them)."""
++    try:
++        bitrate = min(1.0, max(0.0, float(session["br_kbps"]) / MAX_BITRATE_KBPS))
++    except (KeyError, TypeError, ValueError):
++        bitrate = 0.5
++    return [
++        1.0,
++        buffer_ms / (buffer_ms + 10000.0),
++        *(_saturate(session.get(f"ttlb_ewma:{p}"), TTLB_SCALE_MS) for p in PATHWAYS),
++        _saturate(session.get("mtp_kbps"), THROUGHPUT_SCALE_KBPS),
++        bitrate,
++    ]
+ 
+ def _rank_fixed(pathways, stats, context, rng):
+     return list(pathways)
+@@ -56,8 +88,34 @@ def _rank_ucb1(pathways, stats, context, rng):
+     return sorted(order, key=score, reverse=True)
+ 
+ 
++def _solve(matrix, vector):
++    """Solve matrix @ result = vector (small, symmetric positive definite) by elimination."""
++    size = len(vector)
++    rows = [list(map(float, row)) + [float(value)] for row, value in zip(matrix, vector)]
++    for col in range(size):
++        pivot = max(range(col, size), key=lambda r: abs(rows[r][col]))
++        rows[col], rows[pivot] = rows[pivot], rows[col]
++        for r in range(size):
++            if r != col and rows[r][col]:
++                factor = rows[r][col] / rows[col][col]
++                rows[r] = [a - factor * b for a, b in zip(rows[r], rows[col])]
++    return [rows[i][size] / rows[i][i] for i in range(size)]
++
++
++def _linucb_score_d(stats, context):
++    """Disjoint LinUCB for any dimension, statistics in fields A{i}_{j} (i <= j) and B{i}."""
++    size = len(context)
++    matrix = [[(1.0 if i == j else 0.0) + float(stats.get(f"A{min(i, j)}_{max(i, j)}", 0))
++               for j in range(size)] for i in range(size)]
++    b = [float(stats.get(f"B{i}", 0)) for i in range(size)]
++    v = _solve(matrix, context)  # A^-1 x; A is symmetric, so x^T A^-1 b = v . b
++    return sum(vi * bi for vi, bi in zip(v, b)) + math.sqrt(max(0, sum(x * vi for x, vi in zip(context, v))))
++
++
+ def _linucb_score(stats, context):
+     """Disjoint LinUCB: x^T A^-1 b + sqrt(x^T A^-1 x), alpha=1."""
++    if len(context) != 2:
++        return _linucb_score_d(stats, context)
+     # A = I + sum(x x^T), b = sum(reward x), one model per pathway.
+     a = 1 + float(stats.get("a00", 0))
+     off = float(stats.get("a01", 0))
+@@ -95,7 +153,8 @@ def blend_stats(own, shared, prior_strength):
+     """Client statistics plus the shared model, capped at prior_strength observations."""
+     shared_n = float(shared.get("n", 0))
+     weight = min(1.0, prior_strength / shared_n) if shared_n > 0 else 0.0
+-    return {f: float(own.get(f, 0)) + weight * float(shared.get(f, 0)) for f in _STAT_FIELDS}
++    fields = set(_STAT_FIELDS) | set(own) | set(shared)  # includes A{i}_{j}/B{i} of rich contexts
++    return {f: float(own.get(f, 0)) + weight * float(shared.get(f, 0)) for f in fields}
+ 
+ 
+ def rank_pathways(strategy, pathways, stats, context, rng,
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index 2eaad1f..e163a0d 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -19,7 +19,11 @@ DEFAULT_CLIENT_PRIOR_STRENGTH = 5.0
+ #   decision - the context of the steering decision that carried the segment (default)
+ #   segment  - the buffer level reported by the segment's own CMCD response event
+ #   none     - constant context; the steering server then ignores the buffer too
+-CONTEXT_MODES = ("decision", "segment", "none")
++#   rich     - the steering server builds a d-dimensional context from the session's
++#              own measurements (buffer, recent ttlb per CDN, throughput, bitrate);
++#              this store keeps those measurements in the session hash
++CONTEXT_MODES = ("decision", "segment", "none", "rich")
++TTLB_EWMA_ALPHA = 0.3  # weight of the newest video ttlb in session ttlb_ewma:<pathway>
+ # Reward of one correlated video response (see _reward):
+ #   ttlb     - d / (d + 5 * ttlb), delivery time relative to segment duration (default)
+ #   qoe      - per-segment QoE / 5 after Gama et al. (FGCS 2026), Eq. 1-2:
+@@ -196,6 +200,7 @@ class TelemetryStore:
+         bl = cmcd_value(event, "bl", "v")
+         if number(bl) and bl >= 0:
+             pipe.hset(f"session:{sid}", "buffer_ms", bl)
++        self._record_features(pipe, sid, session, pathway, event, ttlb)
+         pipe.expire(f"session:{sid}", SESSION_TTL)
+         pipe.expire(f"run:{run_id}:config", RUN_TTL)
+         pipe.expire(key, RUN_TTL)
+@@ -206,6 +211,21 @@ class TelemetryStore:
+         pipe.execute()
+         return result
+ 
++    def _record_features(self, pipe, sid, session, pathway, event, ttlb):
++        """Session measurements for the rich context: recent video ttlb per CDN, mtp, bitrate."""
++        if event.get("e") != "rr" or event.get("ot") != "v" or not pathway:
++            return
++        status = cmcd_value(event, "rc", "v")
++        if type(status) is int and 200 <= status < 300 and number(ttlb) and ttlb >= 0:
++            previous = session.get(f"ttlb_ewma:{pathway}")
++            value = (ttlb if previous is None else
++                     TTLB_EWMA_ALPHA * ttlb + (1 - TTLB_EWMA_ALPHA) * float(previous))
++            pipe.hset(f"session:{sid}", f"ttlb_ewma:{pathway}", value)
++        for key, field in (("mtp", "mtp_kbps"), ("br", "br_kbps")):
++            value = cmcd_value(event, key, "v")
++            if number(value) and value > 0:
++                pipe.hset(f"session:{sid}", field, value)
++
+     def _learn_response(self, run_id, sid, pathway, url, event):
+         """Credit the CDN attempted by one correlated CMCD video response."""
+         if event.get("e") != "rr" or event.get("ot") != "v" or not pathway:
+@@ -258,15 +278,22 @@ class TelemetryStore:
+         # Per-session model: used by the "<strategy>_client" policies and kept
+         # for every strategy so per-client behavior can be analyzed afterwards.
+         client_key = f"run:{run_id}:sid:{sid}:model:{pathway}"
+-        x0, x1 = decision["context"]
++        context = [float(value) for value in decision["context"]]
+         if config.get("context_mode", "decision") == "segment":
+             # One steering decision covers several segments, so the decision's
+             # buffer level can be stale. Use the buffer reported with this response.
+             bl = cmcd_value(event, "bl", "v")
+             if number(bl) and bl >= 0:
+-                x1 = bl / (bl + 10000.0)
++                context[1] = bl / (bl + 10000.0)
++        x0, x1 = context[0], context[1]
+         update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+                       a11=x1*x1, b0=reward*x0, b1=reward*x1)
++        if len(context) > 2:
++            # d-dimensional LinUCB statistics: A{i}_{j} (upper triangle) and B{i}.
++            for i, xi in enumerate(context):
++                update[f"B{i}"] = reward * xi
++                for j in range(i, len(context)):
++                    update[f"A{i}_{j}"] = xi * context[j]
+         ttfb = cmcd_value(event, "ttfb", "v")
+         if not (number(ttfb) and number(duration) and 0 <= ttfb <= duration):
+             ttfb = None  # dash.js can report a wall-clock time here instead of a duration
+@@ -278,7 +305,8 @@ class TelemetryStore:
+             decision_sequence=decision.get("sequence"),
+             preferred_pathway=decision.get("preferred_pathway"),
+             priority=decision.get("priority"),
+-            decision_context=decision.get("context"), context=[x0, x1],
++            decision_context=decision.get("context"), context=context,
++            context_features=decision.get("context_features"),
+             rc=status, ttfb=ttfb, ttlb=duration,
+             d=cmcd_value(event, "d", "v"), bl=cmcd_value(event, "bl", "v"),
+             br=cmcd_value(event, "br", "v"), mtp=cmcd_value(event, "mtp", "v"),
+diff --git a/tests/test_rich_context.py b/tests/test_rich_context.py
+new file mode 100644
+index 0000000..55ce5af
+--- /dev/null
++++ b/tests/test_rich_context.py
+@@ -0,0 +1,84 @@
++import json
++import random
++
++import pytest
++
++from policies import RICH_FEATURES, _linucb_score, _linucb_score_d, blend_stats, rank_pathways, rich_context
++from test_client_scope import decision, report
++
++PATHS = ["cdn-1", "cdn-2", "cdn-3"]
++
++
++def video(token, pathway="cdn-1", ttlb=100, sequence=0, **cmcd):
++    return dict(report(token, pathway=pathway, duration=ttlb, sequence=sequence), **cmcd)
++
++
++def test_rich_context_is_normalised_and_neutral_when_unmeasured():
++    assert rich_context({}, 0.0) == [1.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5]
++    x = rich_context({"ttlb_ewma:cdn-2": "500", "mtp_kbps": "100000", "br_kbps": "800"}, 10000.0)
++    assert len(x) == len(RICH_FEATURES) == 7
++    assert x[1] == 0.5 and x[3] == 0.5 and x[2] == 0.5 and x[5] == 0.5 and abs(x[6] - 0.32) < 1e-9
++    assert all(0 <= v <= 1 for v in x)
++
++
++def test_general_linucb_matches_the_two_dimensional_closed_form():
++    stats = {"a00": 7, "a01": 2.5, "a11": 1.7, "b0": 5.1, "b1": 1.9}
++    general = {"A0_0": 7, "A0_1": 2.5, "A1_1": 1.7, "B0": 5.1, "B1": 1.9}
++    for x in ([1.0, 0.0], [1.0, 0.4], [1.0, 0.9]):
++        assert abs(_linucb_score(stats, x) - _linucb_score_d(general, x)) < 1e-9
++
++
++def updates(x, reward, n):
++    stats = {"n": n, "reward_sum": reward * n}
++    for i, xi in enumerate(x):
++        stats[f"B{i}"] = reward * xi * n
++        for j in range(i, len(x)):
++            stats[f"A{i}_{j}"] = xi * x[j] * n
++    return stats
++
++
++def test_linucb_learns_that_each_cdn_is_good_where_its_ttlb_is_low():
++    # Two kinds of clients: one sees cdn-1 fast (low ttlb feature), the other cdn-2.
++    near1 = [1.0, 0.3, 0.1, 0.4, 0.4, 0.5, 1.0]
++    near2 = [1.0, 0.3, 0.4, 0.1, 0.4, 0.5, 1.0]
++    stats = {p: {} for p in PATHS}
++    for p, good, bad in (("cdn-1", near1, near2), ("cdn-2", near2, near1)):
++        a, b = updates(good, 0.9, 40), updates(bad, 0.4, 40)
++        stats[p] = {k: a.get(k, 0) + b.get(k, 0) for k in set(a) | set(b)}
++    stats["cdn-3"] = updates([1.0, 0.3, 0.4, 0.4, 0.4, 0.5, 1.0], 0.5, 80)
++    first = lambda x: rank_pathways("linucb", PATHS, stats, x, random.Random(1))[0]
++    assert first(near1) == "cdn-1" and first(near2) == "cdn-2"
++
++
++def test_blend_keeps_the_rich_statistics():
++    blended = blend_stats({"n": 1, "A2_3": 0.2}, {"n": 10, "A2_3": 1.0, "B4": 3.0}, 5.0)
++    assert abs(blended["A2_3"] - 0.7) < 1e-9 and abs(blended["B4"] - 1.5) < 1e-9
++
++
++def test_rich_mode_end_to_end(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="linucb", context_mode="rich")
++    _, token = decision(client)
++    first = json.loads(db.get("run:run:last_decision"))
++    assert first["context"] == [1.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5]
++    assert first["context_features"] == list(RICH_FEATURES)
++    assert store.record_cmcd_event(video(token, ttlb=200, bl=4000, br=2500, mtp=50000)) == "learned"
++    assert store.record_cmcd_event(video(token, ttlb=400, sequence=1)) == "learned"
++    session = db.hgetall("session:a")
++    assert abs(float(session["ttlb_ewma:cdn-1"]) - (0.3 * 400 + 0.7 * 200)) < 1e-9
++    model = db.hgetall("run:run:model:cdn-1")
++    assert float(model["A0_0"]) == 2.0 and float(model["A2_2"]) == 2 * 0.25
++    assert "A6_6" in model and "a00" in model  # legacy fields stay for the other modes
++    decision(client)
++    x = json.loads(db.get("run:run:last_decision"))["context"]
++    assert abs(x[2] - 260 / 760) < 1e-9 and x[3] == x[4] == 0.5
++    assert abs(x[5] - 50000 / 150000) < 1e-9 and x[6] == 1.0
++    (record, _) = store.get_learning_log("run")["records"]
++    assert len(record["context"]) == 7 and record["context_features"] == list(RICH_FEATURES)
++
++
++def test_rich_mode_only_for_linucb(services):
++    _, _, store = services
++    with pytest.raises(ValueError):
++        store.register_session("r", "a", strategy="ucb1", context_mode="rich")
++    store.register_session("r", "a", strategy="linucb_client", context_mode="rich")

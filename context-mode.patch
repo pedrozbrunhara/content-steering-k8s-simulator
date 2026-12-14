@@ -1,0 +1,416 @@
+diff --git a/client/assets/js/main.js b/client/assets/js/main.js
+index a32433b..2f992ce 100644
+--- a/client/assets/js/main.js
++++ b/client/assets/js/main.js
+@@ -63,6 +63,8 @@ async function load(event) {
+   };
+   const priorStrength = Number.parseFloat(query.get("prior_strength"));
+   if (Number.isFinite(priorStrength)) session.client_prior_strength = priorStrength;
++  const contextMode = query.get("context_mode");
++  if (contextMode) session.context_mode = contextMode;
+   const contentId = new URL(session.cid).pathname;
+   byId("session-id").textContent = session.sid;
+   byId("priority").textContent = "—";
+diff --git a/scripts/multi_client.py b/scripts/multi_client.py
+index 0a9c06c..bbb0c68 100644
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -665,6 +665,8 @@ def observe(playwright, args, strategy, output, warmup=None):
+             }
+             if args.client_prior_strength is not None and strategy.endswith("_client"):
+                 query["prior_strength"] = args.client_prior_strength
++            if args.context_mode is not None and strategy.startswith("linucb"):
++                query["context_mode"] = args.context_mode
+             if role == "modified":
+                 query.update(
+                     attack_cdn=args.malicious_cdn,
+@@ -872,6 +874,7 @@ def observe(playwright, args, strategy, output, warmup=None):
+             "client_prior_strength": (
+                 args.client_prior_strength if strategy.endswith("_client") else None
+             ),
++            "context_mode": args.context_mode if strategy.startswith("linucb") else None,
+             "sessions": sessions,
+             "configuration": {
+                 k: v
+@@ -979,6 +982,12 @@ def main():
+         help="Pseudo-observations of the shared model that the *_client strategies blend "
+         "into each player's own statistics; 0 disables the prior (default: the service default, 5)",
+     )
++    parser.add_argument(
++        "--context-mode",
++        choices=("decision", "segment", "none"),
++        help="LinUCB context ablation (linucb strategies only): decision = buffer of the steering "
++        "decision (default), segment = buffer reported with each segment, none = constant context",
++    )
+     parser.add_argument(
+         "--replicate",
+         type=int,
+@@ -1018,6 +1027,8 @@ def main():
+         0 <= args.client_prior_strength < float("inf")
+     ):
+         parser.error("client-prior-strength must be a finite number >= 0")
++    if args.context_mode is not None and not args.strategy.startswith("linucb"):
++        parser.error("context-mode only applies to the linucb strategies")
+     if args.malicious_count and (
+         args.attack_reward is None or not 0 < args.attack_reward < 1
+     ):
+diff --git a/scripts/regret_report.py b/scripts/regret_report.py
+index e0be748..330c401 100644
+--- a/scripts/regret_report.py
++++ b/scripts/regret_report.py
+@@ -151,10 +151,12 @@ class Run:
+     times: np.ndarray
+     clients: list
+     prior: float = None  # shared-prior strength of *_client strategies
++    context_mode: str = None  # LinUCB context ablation (decision / segment / none)
+
+     @property
+     def label(self):
+-        return self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
++        text = self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
++        return text if self.context_mode is None else f"{text} [context {self.context_mode}]"
+
+
+ def analyze(run_dir, summary, truth_path, delays, after):
+@@ -223,7 +225,8 @@ def analyze(run_dir, summary, truth_path, delays, after):
+     prior = config.get("client_prior_strength")
+     return Run(run_dir, summary.get("run_id", run_dir.name), summary["strategy"],
+                truth_path, times, clients,
+-               float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None)
++               float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None,
++               config.get("context_mode") if isinstance(config.get("context_mode"), str) else None)
+
+
+ def client_metrics(result):
+@@ -266,6 +269,7 @@ def aggregate(run):
+     return {
+         "strategy": run.strategy,
+         "client_prior_strength": run.prior,
++        "context_mode": run.context_mode,
+         "run_id": run.run_id,
+         "clients": len(run.clients),
+         "observations": total,
+diff --git a/scripts/run_grid.py b/scripts/run_grid.py
+index 536d125..a156b4e 100644
+--- a/scripts/run_grid.py
++++ b/scripts/run_grid.py
+@@ -11,7 +11,9 @@
+   to <output>-flagged/ and repeated, up to --max-attempts times.
+ * Prior ablation: --prior-strengths 0 5 runs every *_client strategy once per
+   prior value (0 disables the shared prior); other strategies run once.
+-* Resumable: finished (replicate, strategy, prior) runs are kept in
++* Context ablation: --context-modes decision segment none runs every linucb* strategy once per
++  mode (decision = current behaviour, segment = buffer of each segment, none = no buffer).
++* Resumable: finished (replicate, strategy, prior, mode) runs are kept in
+   <output>/grid-progress.jsonl. Run the same command again to continue.
+
+ It refuses to start when the video has irregular segment durations, because the
+@@ -118,27 +120,30 @@ def preflight(args):
+ # ------------------------------------------------------------------ helpers
+
+
+-def configurations(strategies, priors):
+-    """(strategy, prior) pairs; only *_client strategies are repeated for each prior."""
++def configurations(strategies, priors, modes=None):
++    """(strategy, prior, mode) triples.
++
++    *_client strategies are repeated for each prior and linucb* strategies for each context mode.
++    """
+     configs = []
+     for strategy in strategies:
+-        if priors and strategy.endswith("_client"):
+-            configs += [(strategy, prior) for prior in priors]
+-        else:
+-            configs.append((strategy, None))
++        strategy_priors = priors if priors and strategy.endswith("_client") else [None]
++        strategy_modes = modes if modes and strategy.startswith("linucb") else [None]
++        configs += [(strategy, prior, mode) for prior in strategy_priors for mode in strategy_modes]
+     return configs
+
+
+-def label(strategy, prior):
+-    return strategy if prior is None else f"{strategy} (prior {prior:g})"
++def label(strategy, prior, mode=None):
++    text = strategy if prior is None else f"{strategy} (prior {prior:g})"
++    return text if mode is None else f"{text} [context {mode}]"
+
+
+ def plan(configs, replicates):
+-    """(replicate, strategy, prior) triples; the first configuration rotates each replicate."""
++    """(replicate, strategy, prior, mode) tuples; the first configuration rotates each replicate."""
+     items = []
+     for replicate in range(1, replicates + 1):
+         shift = (replicate - 1) % len(configs)
+-        items += [(replicate, s, p) for s, p in configs[shift:] + configs[:shift]]
++        items += [(replicate, *config) for config in configs[shift:] + configs[:shift]]
+     return items
+
+
+@@ -159,7 +164,7 @@ def cleanup(context):
+     kube(context, "delete", "pod", "-l", "app=dash-client", "--ignore-not-found", check=False, quiet=True)
+
+
+-def execute(args, strategy, prior, skip_warmup):
++def execute(args, strategy, prior, mode, skip_warmup):
+     """Run one experiment. Returns (summary_path, error_message)."""
+     output = ROOT / args.output
+     before = summaries(output)
+@@ -170,6 +175,8 @@ def execute(args, strategy, prior, skip_warmup):
+     ]
+     if prior is not None:
+         command += ["--client-prior-strength", str(prior)]
++    if mode is not None:
++        command += ["--context-mode", mode]
+     if skip_warmup:
+         command.append("--skip-warmup")
+     result = subprocess.run(command, cwd=ROOT)
+@@ -187,6 +194,8 @@ def main():
+     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=list(STRATEGIES))
+     parser.add_argument("--prior-strengths", nargs="+", type=float,
+                         help="Run each *_client strategy once per value (0 disables the shared prior)")
++    parser.add_argument("--context-modes", nargs="+", choices=("decision", "segment", "none"),
++                        help="Run each linucb* strategy once per LinUCB context mode")
+     parser.add_argument("--replicates", type=int, default=3)
+     parser.add_argument("--clients", type=int, default=6)
+     parser.add_argument("--seconds", type=int, default=300)
+@@ -212,6 +221,10 @@ def main():
+         if not any(s.endswith("_client") for s in args.strategies):
+             parser.error("--prior-strengths needs at least one *_client strategy")
+         args.prior_strengths = list(dict.fromkeys(args.prior_strengths))
++    if args.context_modes:
++        if not any(s.startswith("linucb") for s in args.strategies):
++            parser.error("--context-modes needs at least one linucb strategy")
++        args.context_modes = list(dict.fromkeys(args.context_modes))
+
+     errors = preflight(args)
+     if errors:
+@@ -220,11 +233,11 @@ def main():
+
+     output = ROOT / args.output
+     flagged_root = ROOT / f"{args.output}-flagged"
+-    items = plan(configurations(list(args.strategies), args.prior_strengths), args.replicates)
++    items = plan(configurations(list(args.strategies), args.prior_strengths, args.context_modes), args.replicates)
+     if args.dry_run:
+         print(f"{len(items)} runs, output {args.output}, CDN caches re-warmed every {args.rewarm_every} runs")
+-        for number, (replicate, strategy, prior) in enumerate(items, 1):
+-            print(f"{number:3d}. replicate {replicate}  {label(strategy, prior)}")
++        for number, (replicate, strategy, prior, mode) in enumerate(items, 1):
++            print(f"{number:3d}. replicate {replicate}  {label(strategy, prior, mode)}")
+         return 0
+
+     output.mkdir(parents=True, exist_ok=True)
+@@ -240,22 +253,22 @@ def main():
+     if progress_file.exists():
+         for line in progress_file.read_text().splitlines():
+             record = json.loads(line)
+-            done.add((record["replicate"], record["strategy"], record.get("prior")))
++            done.add((record["replicate"], record["strategy"], record.get("prior"), record.get("context_mode")))
+
+     pending = [item for item in items if item not in done]
+     log(f"{len(items)} runs planned, {len(items) - len(pending)} already done, {len(pending)} to go")
+     failed, durations, since_warm = [], [], args.rewarm_every
+     try:
+-        for index, (replicate, strategy, prior) in enumerate(pending, 1):
++        for index, (replicate, strategy, prior, mode) in enumerate(pending, 1):
+             for attempt in range(1, args.max_attempts + 1):
+                 if since_warm >= args.rewarm_every:
+                     recreate_cdns(args.context)
+                     since_warm = 0
+                 warm = since_warm == 0
+-                log(f"run {index}/{len(pending)}: replicate {replicate}, {label(strategy, prior)}, "
++                log(f"run {index}/{len(pending)}: replicate {replicate}, {label(strategy, prior, mode)}, "
+                     f"attempt {attempt}{'' if warm else ' (reusing warm cache)'}")
+                 started = time.monotonic()
+-                summary_path, error = execute(args, strategy, prior, skip_warmup=not warm)
++                summary_path, error = execute(args, strategy, prior, mode, skip_warmup=not warm)
+                 since_warm += 1
+                 problems = []
+                 if summary_path and error is None:
+@@ -273,11 +286,11 @@ def main():
+                     shutil.move(str(run_dir), str(flagged_root / run_dir.name))
+                     log(f"  moved to {flagged_root.relative_to(ROOT)}/{run_dir.name}")
+             else:
+-                failed.append((replicate, strategy, prior, error))
++                failed.append((replicate, strategy, prior, mode, error))
+                 continue
+             durations.append(time.monotonic() - started)
+             with progress_file.open("a") as handle:
+-                handle.write(json.dumps({"replicate": replicate, "strategy": strategy, "prior": prior,
++                handle.write(json.dumps({"replicate": replicate, "strategy": strategy, "prior": prior, "context_mode": mode,
+                                          "run": str(summary_path.parent.relative_to(ROOT))}) + "\n")
+             remaining = len(pending) - index
+             eta = timedelta(seconds=int(remaining * sum(durations) / len(durations)))
+@@ -293,8 +306,8 @@ def main():
+         return 3
+
+     log(f"finished: {len(pending) - len(failed)} ok, {len(failed)} failed")
+-    for replicate, strategy, prior, error in failed:
+-        log(f"  FAILED replicate {replicate} {label(strategy, prior)}: {error}")
++    for replicate, strategy, prior, mode, error in failed:
++        log(f"  FAILED replicate {replicate} {label(strategy, prior, mode)}: {error}")
+     print(f"\nAnalyse with:  python3 scripts/regret_report.py {args.output}")
+     return 1 if failed else 0
+
+diff --git a/steering-server/src/app.py b/steering-server/src/app.py
+index 8d7de63..fdfb168 100755
+--- a/steering-server/src/app.py
++++ b/steering-server/src/app.py
+@@ -64,7 +64,10 @@ def create_app(connection=None):
+                 stats = dict(zip(PATHWAYS, models[:n]))
+                 client_stats = dict(zip(PATHWAYS, models[n:])) if scoped else None
+                 buffer_ms = max(0.0, float(session.get("buffer_ms", 0)))
+-                context = [1.0, buffer_ms / (buffer_ms + 10000.0)]
++                if config.get("context_mode") == "none":
++                    context = [1.0, 0.0]  # ablation: no buffer information
++                else:
++                    context = [1.0, buffer_ms / (buffer_ms + 10000.0)]
+                 seed = hashlib.sha256(f"{config['seed']}:{sequence}".encode()).hexdigest()
+                 priority = rank_pathways(
+                     config["strategy"], PATHWAYS, stats,
+diff --git a/telemetry-service/src/app.py b/telemetry-service/src/app.py
+index 2aa712a..e4b5ce6 100644
+--- a/telemetry-service/src/app.py
++++ b/telemetry-service/src/app.py
+@@ -44,7 +44,7 @@ def register_session():
+         store.register_session(
+             data.get("run_id"), data.get("sid"), data.get("cid", ""),
+             data.get("strategy", "ucb1"), data.get("seed", 1),
+-            data.get("client_prior_strength"),
++            data.get("client_prior_strength"), data.get("context_mode"),
+         )
+     except ValueError as error:
+         return jsonify(error=str(error)), 400
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index 1355bfa..2008d1a 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -15,6 +15,11 @@ LEARNING = ("epsilon_greedy", "ucb1", "linucb")
+ # Keep in sync with STRATEGIES in steering-server/src/policies.py.
+ STRATEGIES = {"fixed", "random", *LEARNING, *(f"{name}_client" for name in LEARNING)}
+ DEFAULT_CLIENT_PRIOR_STRENGTH = 5.0
++# How the LinUCB context of a response is chosen (see _learn_response):
++#   decision - the context of the steering decision that carried the segment (default)
++#   segment  - the buffer level reported by the segment's own CMCD response event
++#   none     - constant context; the steering server then ignores the buffer too
++CONTEXT_MODES = ("decision", "segment", "none")
+ IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+ RUN_TTL = int(os.getenv("RUN_TTL_SECONDS", "86400"))
+@@ -43,7 +48,7 @@ class TelemetryStore:
+         return bool(self.redis.ping())
+
+     def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1,
+-                         client_prior_strength=None):
++                         client_prior_strength=None, context_mode=None):
+         if not all(isinstance(v, str) and IDENTIFIER.fullmatch(v) for v in (run_id, sid)):
+             raise ValueError("run_id and sid must contain 1-128 letters, digits, '_' or '-'")
+         if strategy not in STRATEGIES or type(seed) is not int:
+@@ -56,6 +61,12 @@ class TelemetryStore:
+             if not number(strength) or strength < 0:
+                 raise ValueError("client_prior_strength must be a non-negative number")
+             config["client_prior_strength"] = float(strength)
++        if context_mode is not None:
++            if strategy not in ("linucb", "linucb_client"):
++                raise ValueError("context_mode only applies to the linucb strategies")
++            if context_mode not in CONTEXT_MODES:
++                raise ValueError(f"context_mode must be one of {', '.join(CONTEXT_MODES)}")
++            config["context_mode"] = context_mode
+         session_key, config_key = f"session:{sid}", f"run:{run_id}:config"
+         with self.redis.pipeline() as pipe:
+             while True:
+@@ -181,6 +192,12 @@ class TelemetryStore:
+         # for every strategy so per-client behavior can be analyzed afterwards.
+         client_key = f"run:{run_id}:sid:{sid}:model:{pathway}"
+         x0, x1 = decision["context"]
++        if self._context_mode(run_id) == "segment":
++            # One steering decision covers several segments, so the decision's
++            # buffer level can be stale. Use the buffer reported with this response.
++            bl = cmcd_value(event, "bl", "v")
++            if number(bl) and bl >= 0:
++                x1 = bl / (bl + 10000.0)
+         update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+                       a11=x1*x1, b0=reward*x0, b1=reward*x1)
+         with self.redis.pipeline() as pipe:
+@@ -204,6 +221,10 @@ class TelemetryStore:
+                 except redis.WatchError:
+                     continue
+
++    def _context_mode(self, run_id):
++        raw = self.redis.get(f"run:{run_id}:config")
++        return json.loads(raw).get("context_mode", "decision") if raw else "decision"
++
+     def get_state(self, run_id):
+         pipe = self.redis.pipeline()
+         pipe.get(f"run:{run_id}:config")
+diff --git a/tests/test_context_mode.py b/tests/test_context_mode.py
+new file mode 100644
+index 0000000..2fc8c3f
+--- /dev/null
++++ b/tests/test_context_mode.py
+@@ -0,0 +1,66 @@
++import json
++
++from test_client_scope import decision, report
++
++
++def x1(buffer_ms):
++    return buffer_ms / (buffer_ms + 10000.0)
++
++
++def test_context_mode_registration(services):
++    _, _, store = services
++    store.register_session("r1", "a", strategy="linucb_client", context_mode="none")
++    assert store.get_state("r1")["config"]["context_mode"] == "none"
++    store.register_session("r2", "b", strategy="linucb")  # default: no key, behaves as "decision"
++    assert "context_mode" not in store.get_state("r2")["config"]
++    for strategy, mode in (("ucb1", "none"), ("linucb", "bogus"), ("linucb", True)):
++        try:
++            store.register_session("bad", "c", strategy=strategy, context_mode=mode)
++        except ValueError:
++            continue
++        raise AssertionError(f"{strategy}/{mode!r} accepted")
++    try:
++        store.register_session("r1", "d", strategy="linucb_client", context_mode="segment")
++    except ValueError:
++        pass
++    else:
++        raise AssertionError("different context mode must be a different run")
++
++
++def test_none_mode_hides_the_buffer_from_the_policy(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="linucb_client", context_mode="none")
++    _, token = decision(client)
++    store.record_cmcd_event(dict(report(token), bl=8000))
++    decision(client)
++    assert json.loads(db.get("run:run:last_decision"))["context"] == [1.0, 0.0]
++    assert float(db.hget("run:run:model:cdn-1", "a11")) == 0.0
++
++
++def test_decision_mode_uses_the_buffer_in_the_decision(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="linucb_client", context_mode="decision")
++    _, token = decision(client)
++    store.record_cmcd_event(dict(report(token), bl=8000))
++    decision(client)
++    assert abs(json.loads(db.get("run:run:last_decision"))["context"][1] - x1(8000)) < 1e-9
++    # the first response is credited with the context of the decision that carried it (buffer 0)
++    assert float(db.hget("run:run:model:cdn-1", "a11")) == 0.0
++
++
++def test_segment_mode_credits_the_segments_own_buffer(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="linucb_client", context_mode="segment")
++    _, token = decision(client)
++    assert store.record_cmcd_event(dict(report(token), bl=8000)) == "learned"
++    decision(client)
++    # decisions still use the session buffer ...
++    assert abs(json.loads(db.get("run:run:last_decision"))["context"][1] - x1(8000)) < 1e-9
++    # ... but the first segment is credited with its own buffer, not the decision's [1, 0]
++    assert abs(float(db.hget("run:run:model:cdn-1", "a11")) - x1(8000) ** 2) < 1e-9
++    assert abs(float(db.hget("run:run:sid:a:model:cdn-1", "b1"))
++               - float(db.hget("run:run:sid:a:model:cdn-1", "reward_sum")) * x1(8000)) < 1e-9
++    # a response without bl falls back to the decision context
++    _, token2 = decision(client)
++    store.record_cmcd_event(report(token2, sequence=1))  # no bl in this event
++    assert db.hget("run:run:model:cdn-1", "n") == "2"

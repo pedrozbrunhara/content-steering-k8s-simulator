@@ -1,0 +1,457 @@
+diff --git a/README.md b/README.md
+index 7338b31..b2266f0 100644
+--- a/README.md
++++ b/README.md
+@@ -65,6 +65,8 @@ The first session defines the run's strategy and seed; conflicting records are r
+ 
+ Each valid video segment attempt with `e=rr`, session, and decision trains the requested URL's CDN, once per CMCD report. A response of `rc=0` or HTTP error 4xx/5xx receives zero reward. For a 2xx response, the reward is `d/(d+5×ttlb)`, using media duration `d` and download time `ttlb` in milliseconds. The factor 5 increases sensitivity to delivery-time differences; it is an experiment parameter, not a CMCD standard. A successful fallback CDN receives its own reward; no previous stall is attributed to it. The result is a limited indicator of media delivery capacity, not the session's observed QoE. This is a simulator choice, not a formula prescribed by CMCD or Content Steering.
+ 
++`--reward-mode` (in `multi_client.py` and `run_grid.py`) replaces this reward for a run. `qoe` uses a per-segment QoE after Gama et al. (FGCS 2026, Eq. 1–2): quality `q(br) = 0.779·ln(613.848·br/2500)` in [1, 5], minus the switch `|q − q_previous|` of the same player, minus an estimated stall `max(0, ttlb − bl)` in seconds, clipped to [0, 5] and divided by 5. The player sends `br` and `bs` in the CMCD `rr` report for this. `qoe_ttlb` mixes it with the default reward, `w·qoe + (1 − w)·d/(d+5×ttlb)`, with `--qoe-weight w` (default 0.5). Startup delay is not part of the per-segment reward. Error responses still score zero; a 2xx report without `br` does not train (`missing_bitrate`). The default is `ttlb`.
++
+ With the `_client` strategies each player gets its own ranking. Every correlated response also trains a per-session model (`run:<id>:sid:<sid>:model:<pathway>`, kept for every strategy and exposed as `client_model` in `/v1/state/<run_id>`). A new player starts from the run-wide ranking and moves to its own evidence as it accumulates; the shared model is capped, so it never outweighs what the player has measured. `fixed` and `random` have no per-client variant.
+ 
+ LinUCB uses the context `[1, buffer_ms / (buffer_ms + 10000)]`, captured prior to the decision. `RELOAD-URI` carries the private `decision_id`, which the client copies to `cs_decision` in the media URL. These parameters serve simulator correlation and are not CMCD fields.
+diff --git a/client/assets/js/main.js b/client/assets/js/main.js
+index 2f992ce..c13414e 100644
+--- a/client/assets/js/main.js
++++ b/client/assets/js/main.js
+@@ -65,6 +65,10 @@ async function load(event) {
+   if (Number.isFinite(priorStrength)) session.client_prior_strength = priorStrength;
+   const contextMode = query.get("context_mode");
+   if (contextMode) session.context_mode = contextMode;
++  const rewardMode = query.get("reward_mode");
++  if (rewardMode) session.reward_mode = rewardMode;
++  const qoeWeight = Number.parseFloat(query.get("qoe_weight"));
++  if (Number.isFinite(qoeWeight)) session.qoe_weight = qoeWeight;
+   const contentId = new URL(session.cid).pathname;
+   byId("session-id").textContent = session.sid;
+   byId("priority").textContent = "—";
+@@ -160,6 +164,8 @@ async function load(event) {
+               "ttlb",
+               "d",
+               "bl",
++              "br",
++              "bs",
+             ],
+           },
+           {
+diff --git a/docs/design.md b/docs/design.md
+index d9b1a3e..9a3f5f3 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -29,6 +29,18 @@ state is temporary in Redis; the runner creates a fresh run ID for each trial
+ and does not carry learned models between trials. CDN caches are shared across
+ trials unless explicitly reset.
+ 
++### QoE reward
++
++A run can instead use `reward_mode` `qoe` or `qoe_ttlb`. The per-segment QoE
++follows Eq. 1–2 of Gama et al. (FGCS 2026): `q(br)` on the logarithmic scale
++[1, 5] relative to the highest bitrate in the MPD, minus the quality switch from
++the player's previous segment, minus an estimated stall `max(0, ttlb − bl)` in
++seconds, clipped to [0, 5] and divided by 5. The stall is an estimate from the
++request's buffer level, not a measured rebuffering event, and startup delay is
++left out because it belongs to the session rather than to one CDN response.
++`qoe_ttlb` mixes this with the delivery-time reward so CDNs that deliver the same
++bitrate without stalls still differ by download time.
++
+ ## Interpreting results
+ 
+ The CSS trusts eligible client reports. A modified player can lie about the
+diff --git a/scripts/multi_client.py b/scripts/multi_client.py
+index bbb0c68..c677b57 100644
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -667,6 +667,10 @@ def observe(playwright, args, strategy, output, warmup=None):
+                 query["prior_strength"] = args.client_prior_strength
+             if args.context_mode is not None and strategy.startswith("linucb"):
+                 query["context_mode"] = args.context_mode
++            if args.reward_mode is not None:
++                query["reward_mode"] = args.reward_mode
++            if args.qoe_weight is not None:
++                query["qoe_weight"] = args.qoe_weight
+             if role == "modified":
+                 query.update(
+                     attack_cdn=args.malicious_cdn,
+@@ -875,6 +879,11 @@ def observe(playwright, args, strategy, output, warmup=None):
+                 args.client_prior_strength if strategy.endswith("_client") else None
+             ),
+             "context_mode": args.context_mode if strategy.startswith("linucb") else None,
++            "reward_mode": args.reward_mode or "ttlb",
++            "qoe_weight": (
++                (0.5 if args.qoe_weight is None else args.qoe_weight)
++                if args.reward_mode == "qoe_ttlb" else None
++            ),
+             "sessions": sessions,
+             "configuration": {
+                 k: v
+@@ -988,6 +997,17 @@ def main():
+         help="LinUCB context ablation (linucb strategies only): decision = buffer of the steering "
+         "decision (default), segment = buffer reported with each segment, none = constant context",
+     )
++    parser.add_argument(
++        "--reward-mode",
++        choices=("ttlb", "qoe", "qoe_ttlb"),
++        help="Reward of each video segment: ttlb = d/(d+5*ttlb) (default), qoe = per-segment "
++        "QoE/5 (bitrate quality, switch and stall, Gama et al. 2026), qoe_ttlb = weighted mix",
++    )
++    parser.add_argument(
++        "--qoe-weight",
++        type=float,
++        help="Weight of the QoE term in --reward-mode qoe_ttlb, in [0, 1] (default 0.5)",
++    )
+     parser.add_argument(
+         "--replicate",
+         type=int,
+@@ -1029,6 +1049,10 @@ def main():
+         parser.error("client-prior-strength must be a finite number >= 0")
+     if args.context_mode is not None and not args.strategy.startswith("linucb"):
+         parser.error("context-mode only applies to the linucb strategies")
++    if args.qoe_weight is not None and (
++        args.reward_mode != "qoe_ttlb" or not 0 <= args.qoe_weight <= 1
++    ):
++        parser.error("qoe-weight needs --reward-mode qoe_ttlb and a value in [0, 1]")
+     if args.malicious_count and (
+         args.attack_reward is None or not 0 < args.attack_reward < 1
+     ):
+diff --git a/scripts/regret_report.py b/scripts/regret_report.py
+index 330c401..378626c 100644
+--- a/scripts/regret_report.py
++++ b/scripts/regret_report.py
+@@ -152,11 +152,13 @@ class Run:
+     clients: list
+     prior: float = None  # shared-prior strength of *_client strategies
+     context_mode: str = None  # LinUCB context ablation (decision / segment / none)
++    reward_mode: str = None  # segment reward when not the default ttlb (qoe / qoe_ttlb)
+ 
+     @property
+     def label(self):
+         text = self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
+-        return text if self.context_mode is None else f"{text} [context {self.context_mode}]"
++        text = text if self.context_mode is None else f"{text} [context {self.context_mode}]"
++        return text if self.reward_mode is None else f"{text} {{reward {self.reward_mode}}}"
+ 
+ 
+ def analyze(run_dir, summary, truth_path, delays, after):
+@@ -226,7 +228,8 @@ def analyze(run_dir, summary, truth_path, delays, after):
+     return Run(run_dir, summary.get("run_id", run_dir.name), summary["strategy"],
+                truth_path, times, clients,
+                float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None,
+-               config.get("context_mode") if isinstance(config.get("context_mode"), str) else None)
++               config.get("context_mode") if isinstance(config.get("context_mode"), str) else None,
++               config.get("reward_mode") if config.get("reward_mode") in ("qoe", "qoe_ttlb") else None)
+ 
+ 
+ def client_metrics(result):
+@@ -270,6 +273,7 @@ def aggregate(run):
+         "strategy": run.strategy,
+         "client_prior_strength": run.prior,
+         "context_mode": run.context_mode,
++        "reward_mode": run.reward_mode or "ttlb",
+         "run_id": run.run_id,
+         "clients": len(run.clients),
+         "observations": total,
+diff --git a/scripts/run_grid.py b/scripts/run_grid.py
+index a156b4e..c3b96c0 100644
+--- a/scripts/run_grid.py
++++ b/scripts/run_grid.py
+@@ -13,6 +13,8 @@
+   prior value (0 disables the shared prior); other strategies run once.
+ * Context ablation: --context-modes decision segment none runs every linucb* strategy once per
+   mode (decision = current behaviour, segment = buffer of each segment, none = no buffer).
++* Reward: --reward-mode qoe or qoe_ttlb (with --qoe-weight) trains every run of the grid
++  with a QoE-based reward; use a separate --output per reward mode to compare them.
+ * Resumable: finished (replicate, strategy, prior, mode) runs are kept in
+   <output>/grid-progress.jsonl. Run the same command again to continue.
+ 
+@@ -177,6 +179,10 @@ def execute(args, strategy, prior, mode, skip_warmup):
+         command += ["--client-prior-strength", str(prior)]
+     if mode is not None:
+         command += ["--context-mode", mode]
++    if args.reward_mode is not None:
++        command += ["--reward-mode", args.reward_mode]
++    if args.qoe_weight is not None:
++        command += ["--qoe-weight", str(args.qoe_weight)]
+     if skip_warmup:
+         command.append("--skip-warmup")
+     result = subprocess.run(command, cwd=ROOT)
+@@ -196,6 +202,10 @@ def main():
+                         help="Run each *_client strategy once per value (0 disables the shared prior)")
+     parser.add_argument("--context-modes", nargs="+", choices=("decision", "segment", "none"),
+                         help="Run each linucb* strategy once per LinUCB context mode")
++    parser.add_argument("--reward-mode", choices=("ttlb", "qoe", "qoe_ttlb"),
++                        help="Segment reward for every run (default: ttlb, d/(d+5*ttlb))")
++    parser.add_argument("--qoe-weight", type=float,
++                        help="Weight of the QoE term with --reward-mode qoe_ttlb (default 0.5)")
+     parser.add_argument("--replicates", type=int, default=3)
+     parser.add_argument("--clients", type=int, default=6)
+     parser.add_argument("--seconds", type=int, default=300)
+@@ -221,6 +231,8 @@ def main():
+         if not any(s.endswith("_client") for s in args.strategies):
+             parser.error("--prior-strengths needs at least one *_client strategy")
+         args.prior_strengths = list(dict.fromkeys(args.prior_strengths))
++    if args.qoe_weight is not None and (args.reward_mode != "qoe_ttlb" or not 0 <= args.qoe_weight <= 1):
++        parser.error("--qoe-weight needs --reward-mode qoe_ttlb and a value in [0, 1]")
+     if args.context_modes:
+         if not any(s.startswith("linucb") for s in args.strategies):
+             parser.error("--context-modes needs at least one linucb strategy")
+@@ -235,13 +247,18 @@ def main():
+     flagged_root = ROOT / f"{args.output}-flagged"
+     items = plan(configurations(list(args.strategies), args.prior_strengths, args.context_modes), args.replicates)
+     if args.dry_run:
+-        print(f"{len(items)} runs, output {args.output}, CDN caches re-warmed every {args.rewarm_every} runs")
++        print(f"{len(items)} runs, output {args.output}, reward {args.reward_mode or 'ttlb'}, "
++              f"CDN caches re-warmed every {args.rewarm_every} runs")
+         for number, (replicate, strategy, prior, mode) in enumerate(items, 1):
+             print(f"{number:3d}. replicate {replicate}  {label(strategy, prior, mode)}")
+         return 0
+ 
+     output.mkdir(parents=True, exist_ok=True)
+     config = {"clients": args.clients, "seconds": args.seconds, "fault_manifest": args.fault_manifest}
++    if args.reward_mode not in (None, "ttlb"):  # absent key = ttlb, so older grids still resume
++        config["reward_mode"] = args.reward_mode
++        if args.reward_mode == "qoe_ttlb":
++            config["qoe_weight"] = 0.5 if args.qoe_weight is None else args.qoe_weight
+     config_file = output / "grid-config.json"
+     if config_file.exists() and json.loads(config_file.read_text()) != config:
+         print(f"{config_file} holds a different configuration; use another --output", file=sys.stderr)
+diff --git a/telemetry-service/src/app.py b/telemetry-service/src/app.py
+index e4b5ce6..3384eea 100644
+--- a/telemetry-service/src/app.py
++++ b/telemetry-service/src/app.py
+@@ -45,6 +45,7 @@ def register_session():
+             data.get("run_id"), data.get("sid"), data.get("cid", ""),
+             data.get("strategy", "ucb1"), data.get("seed", 1),
+             data.get("client_prior_strength"), data.get("context_mode"),
++            data.get("reward_mode"), data.get("qoe_weight"),
+         )
+     except ValueError as error:
+         return jsonify(error=str(error)), 400
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index 2008d1a..440ae21 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -20,6 +20,17 @@ DEFAULT_CLIENT_PRIOR_STRENGTH = 5.0
+ #   segment  - the buffer level reported by the segment's own CMCD response event
+ #   none     - constant context; the steering server then ignores the buffer too
+ CONTEXT_MODES = ("decision", "segment", "none")
++# Reward of one correlated video response (see _reward):
++#   ttlb     - d / (d + 5 * ttlb), delivery time relative to segment duration (default)
++#   qoe      - per-segment QoE / 5 after Gama et al. (FGCS 2026), Eq. 1-2:
++#              q(br) - |q(br) - q(previous br)| - estimated stall (s), clipped to [0, 5]
++#   qoe_ttlb - qoe_weight * qoe + (1 - qoe_weight) * ttlb
++REWARD_MODES = ("ttlb", "qoe", "qoe_ttlb")
++DEFAULT_QOE_WEIGHT = 0.5
++# q(s) = a1 * ln(a2 * s / s_max), Eq. 1 of Gama et al.; q(s_max) = 5. s_max is the
++# highest video bitrate of the packaged MPD (720p, 2500 kbps).
++QOE_A1, QOE_A2 = 0.779, 613.848
++QOE_MAX_BITRATE_KBPS = float(os.getenv("QOE_MAX_BITRATE_KBPS", "2500"))
+ IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
+ RUN_TTL = int(os.getenv("RUN_TTL_SECONDS", "86400"))
+@@ -29,6 +40,18 @@ def number(value):
+     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+ 
+ 
++def segment_quality(bitrate_kbps, max_bitrate_kbps=QOE_MAX_BITRATE_KBPS):
++    """Perceptual quality q in [1, 5] of one segment from its encoded bitrate."""
++    ratio = min(1.0, bitrate_kbps / max_bitrate_kbps)
++    return min(5.0, max(1.0, QOE_A1 * math.log(QOE_A2 * ratio)))
++
++
++def segment_qoe(quality, previous_quality, stall_seconds):
++    """Per-segment share of Eq. 2: quality minus switch and stall, clipped to [0, 5]."""
++    switch = abs(quality - previous_quality) if previous_quality is not None else 0.0
++    return min(5.0, max(0.0, quality - switch - stall_seconds))
++
++
+ def pathway_from_url(url):
+     parsed = urlsplit(url)
+     match = re.fullmatch(r"(cdn-[123])\.default\.svc\.cluster\.local", parsed.hostname or "")
+@@ -48,7 +71,8 @@ class TelemetryStore:
+         return bool(self.redis.ping())
+ 
+     def register_session(self, run_id, sid, cid="", strategy="ucb1", seed=1,
+-                         client_prior_strength=None, context_mode=None):
++                         client_prior_strength=None, context_mode=None,
++                         reward_mode=None, qoe_weight=None):
+         if not all(isinstance(v, str) and IDENTIFIER.fullmatch(v) for v in (run_id, sid)):
+             raise ValueError("run_id and sid must contain 1-128 letters, digits, '_' or '-'")
+         if strategy not in STRATEGIES or type(seed) is not int:
+@@ -67,6 +91,17 @@ class TelemetryStore:
+             if context_mode not in CONTEXT_MODES:
+                 raise ValueError(f"context_mode must be one of {', '.join(CONTEXT_MODES)}")
+             config["context_mode"] = context_mode
++        if reward_mode is not None:
++            if reward_mode not in REWARD_MODES:
++                raise ValueError(f"reward_mode must be one of {', '.join(REWARD_MODES)}")
++            config["reward_mode"] = reward_mode
++        if qoe_weight is not None or config.get("reward_mode") == "qoe_ttlb":
++            if config.get("reward_mode") != "qoe_ttlb":
++                raise ValueError("qoe_weight only applies to reward_mode qoe_ttlb")
++            weight = DEFAULT_QOE_WEIGHT if qoe_weight is None else qoe_weight
++            if not number(weight) or not 0 <= weight <= 1:
++                raise ValueError("qoe_weight must be a number in [0, 1]")
++            config["qoe_weight"] = float(weight)
+         session_key, config_key = f"session:{sid}", f"run:{run_id}:config"
+         with self.redis.pipeline() as pipe:
+             while True:
+@@ -167,11 +202,28 @@ class TelemetryStore:
+             return "invalid_response"
+         if duration is not None and (not number(duration) or duration < 0):
+             return "invalid_duration"
++        config = self._config(run_id)
++        reward_mode = config.get("reward_mode", "ttlb")
++        qoe = None
+         if 200 <= status < 300:
+             media_duration = cmcd_value(event, "d", "v")
+             if not number(duration) or not number(media_duration) or media_duration <= 0:
+                 return "invalid_duration"
+             reward = media_duration / (media_duration + 5 * duration)
++            if reward_mode != "ttlb":
++                bitrate = cmcd_value(event, "br", "v")
++                if not number(bitrate) or bitrate <= 0:
++                    return "missing_bitrate"
++                quality = segment_quality(bitrate)
++                previous = self.redis.hget(f"session:{sid}", "last_quality")
++                # Stall estimate: the part of the download that outlasted the
++                # buffer the player had when it requested the segment.
++                buffer_ms = cmcd_value(event, "bl", "v")
++                stall = max(0.0, duration - buffer_ms) / 1000 if number(buffer_ms) and buffer_ms >= 0 else 0.0
++                qoe = segment_qoe(quality, float(previous) if previous is not None else None, stall)
++                qoe_reward = qoe / 5
++                weight = config.get("qoe_weight", DEFAULT_QOE_WEIGHT)
++                reward = qoe_reward if reward_mode == "qoe" else weight * qoe_reward + (1 - weight) * reward
+         else:
+             reward = 0.0
+         decision_id = parse_qs(urlsplit(url).query).get("cs_decision", [""])[0]
+@@ -192,7 +244,7 @@ class TelemetryStore:
+         # for every strategy so per-client behavior can be analyzed afterwards.
+         client_key = f"run:{run_id}:sid:{sid}:model:{pathway}"
+         x0, x1 = decision["context"]
+-        if self._context_mode(run_id) == "segment":
++        if config.get("context_mode", "decision") == "segment":
+             # One steering decision covers several segments, so the decision's
+             # buffer level can be stale. Use the buffer reported with this response.
+             bl = cmcd_value(event, "bl", "v")
+@@ -214,16 +266,19 @@ class TelemetryStore:
+                             pipe.hincrbyfloat(key, field, value)
+                         pipe.expire(key, RUN_TTL)
+                     pipe.set(f"run:{run_id}:last_feedback", time.time(), ex=RUN_TTL)
++                    if qoe is not None:
++                        pipe.hset(f"session:{sid}", "last_quality", quality)
+                     self._audit(pipe, run_id, "learning_update", event, decision=decision,
+-                                pathway=pathway, reward=reward)
++                                pathway=pathway, reward=reward, reward_mode=reward_mode,
++                                **({"qoe": qoe, "stall_s": stall} if qoe is not None else {}))
+                     pipe.execute()
+                     return "learned"
+                 except redis.WatchError:
+                     continue
+ 
+-    def _context_mode(self, run_id):
++    def _config(self, run_id):
+         raw = self.redis.get(f"run:{run_id}:config")
+-        return json.loads(raw).get("context_mode", "decision") if raw else "decision"
++        return json.loads(raw) if raw else {}
+ 
+     def get_state(self, run_id):
+         pipe = self.redis.pipeline()
+diff --git a/tests/test_reward_mode.py b/tests/test_reward_mode.py
+new file mode 100644
+index 0000000..52367a6
+--- /dev/null
++++ b/tests/test_reward_mode.py
+@@ -0,0 +1,92 @@
++import json
++import math
++
++import pytest
++
++import store as telemetry_store
++from store import segment_qoe, segment_quality
++from test_client_scope import decision, report
++
++
++def mean_reward(db, key="run:run:model:cdn-1"):
++    return float(db.hget(key, "reward_sum")) / float(db.hget(key, "n"))
++
++
++def qoe_report(token, sequence=0, br=2500, bl=8000, ttlb=100):
++    return dict(report(token, duration=ttlb, sequence=sequence), br=br, bl=bl)
++
++
++def test_quality_follows_the_log_law_of_gama_et_al():
++    assert abs(segment_quality(2500) - 5.0) < 0.01  # q(s_max) = a1 ln(a2) = 5
++    assert abs(segment_quality(800) - 0.779 * math.log(613.848 * 800 / 2500)) < 1e-9
++    assert segment_quality(10) == 1.0 and segment_quality(9999) == 5.0  # clipped to [1, 5]
++
++
++def test_segment_qoe_subtracts_switch_and_stall():
++    assert segment_qoe(5.0, None, 0.0) == 5.0
++    assert abs(segment_qoe(4.1, 5.0, 0.0) - 3.2) < 1e-9
++    assert abs(segment_qoe(5.0, 5.0, 1.5) - 3.5) < 1e-9
++    assert segment_qoe(1.0, 5.0, 3.0) == 0.0
++
++
++def test_registration_validates_reward_mode(services):
++    _, _, store = services
++    store.register_session("r1", "a", strategy="ucb1", reward_mode="qoe_ttlb")
++    config = store.get_state("r1")["config"]
++    assert config["reward_mode"] == "qoe_ttlb" and config["qoe_weight"] == 0.5
++    store.register_session("r2", "b", strategy="ucb1")
++    assert "reward_mode" not in store.get_state("r2")["config"]
++    for kwargs in (dict(reward_mode="bogus"), dict(reward_mode="qoe", qoe_weight=0.3),
++                   dict(qoe_weight=0.3), dict(reward_mode="qoe_ttlb", qoe_weight=1.5)):
++        with pytest.raises(ValueError):
++            store.register_session("bad", "c", strategy="ucb1", **kwargs)
++    with pytest.raises(ValueError):  # a different reward is a different run
++        store.register_session("r1", "d", strategy="ucb1", reward_mode="qoe")
++
++
++def test_default_reward_is_unchanged(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1")
++    _, token = decision(client)
++    assert store.record_cmcd_event(qoe_report(token, br=800)) == "learned"
++    assert abs(mean_reward(db) - 4000 / (4000 + 5 * 100)) < 1e-9
++
++
++def test_qoe_reward_uses_bitrate_switch_and_stall(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1_client", reward_mode="qoe")
++    _, token = decision(client)
++    assert store.record_cmcd_event(qoe_report(token, sequence=0, br=2500)) == "learned"
++    assert abs(mean_reward(db) - 1.0) < 1e-3
++    # switch down to 360p and a download 1.5 s longer than the 500 ms buffer
++    assert store.record_cmcd_event(qoe_report(token, sequence=1, br=800, bl=500, ttlb=2000)) == "learned"
++    q = segment_quality(800)
++    expected = segment_qoe(q, segment_quality(2500), 1.5) / 5
++    total = float(db.hget("run:run:model:cdn-1", "reward_sum"))
++    assert abs(total - (segment_quality(2500) / 5 + expected)) < 1e-9
++    assert abs(float(db.hget("session:a", "last_quality")) - q) < 1e-9
++    audit = [json.loads(e[1]["data"]) for e in db.xrange("run:run:observations")]
++    updates = [a for a in audit if a["source"] == "learning_update"]
++    assert updates[-1]["reward_mode"] == "qoe" and abs(updates[-1]["stall_s"] - 1.5) < 1e-9
++
++
++def test_mixed_reward_weights_qoe_and_delivery_time(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="linucb", reward_mode="qoe_ttlb", qoe_weight=0.25)
++    _, token = decision(client)
++    assert store.record_cmcd_event(qoe_report(token, br=2500, ttlb=400)) == "learned"
++    expected = 0.25 * segment_quality(2500) / 5 + 0.75 * 4000 / (4000 + 5 * 400)
++    assert abs(mean_reward(db) - expected) < 1e-9
++
++
++def test_qoe_reward_needs_the_bitrate_and_errors_still_score_zero(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1", reward_mode="qoe")
++    _, token = decision(client)
++    assert store.record_cmcd_event(report(token)) == "missing_bitrate"
++    assert store.record_cmcd_event(dict(report(token, sequence=1), rc=503)) == "learned"
++    assert mean_reward(db) == 0.0
++
++
++def test_reward_modes_listed_once():
++    assert telemetry_store.REWARD_MODES == ("ttlb", "qoe", "qoe_ttlb")

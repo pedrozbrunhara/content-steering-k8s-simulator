@@ -29,6 +29,38 @@ state is temporary in Redis; the runner creates a fresh run ID for each trial
 and does not carry learned models between trials. CDN caches are shared across
 trials unless explicitly reset.
 
+### QoE reward
+
+A run can instead use `reward_mode` `qoe` or `qoe_ttlb`. The per-segment QoE
+follows Eq. 1–2 of Gama et al. (FGCS 2026): `q(br)` on the logarithmic scale
+[1, 5] relative to the highest bitrate in the MPD, minus the quality switch from
+the player's previous segment, minus an estimated stall `max(0, ttlb − bl)` in
+seconds, clipped to [0, 5] and divided by 5. The stall is an estimate from the
+request's buffer level, not a measured rebuffering event, and startup delay is
+left out because it belongs to the session rather than to one CDN response.
+`qoe_ttlb` mixes this with the delivery-time reward so CDNs that deliver the same
+bitrate without stalls still differ by download time.
+
+### Rich context
+
+With `context_mode` `rich`, LinUCB (shared or per client) uses the player's own
+measurements at decision time: buffer, the recent video `ttlb` it saw from each
+CDN, its throughput estimate (`mtp`) and its current bitrate, all scaled to
+[0, 1]. The question it tests is whether one shared model can tell clients apart
+by what they measure, instead of keeping one model per client. A CDN a player
+has never used has a neutral 0.5 feature, so the first decisions still explore.
+
+### Neural-Linear
+
+`neural_linear` is the first deep policy. A small network (7→16→8, tanh) maps
+the rich context to a learned representation and is trained to predict the
+reward of the CDN that served each segment; a disjoint LinUCB on that
+representation decides and explores. This keeps the uncertainty estimate of
+LinUCB, which a plain network does not have, while letting the network find
+non-linear combinations of the measurements. The network is retrained from the
+whole learning log every 24 observations, so its cost grows with run length;
+for 300-second runs that is a fraction of a second per retraining.
+
 ## Interpreting results
 
 The CSS trusts eligible client reports. A modified player can lie about the

@@ -63,6 +63,12 @@ async function load(event) {
   };
   const priorStrength = Number.parseFloat(query.get("prior_strength"));
   if (Number.isFinite(priorStrength)) session.client_prior_strength = priorStrength;
+  const contextMode = query.get("context_mode");
+  if (contextMode) session.context_mode = contextMode;
+  const rewardMode = query.get("reward_mode");
+  if (rewardMode) session.reward_mode = rewardMode;
+  const qoeWeight = Number.parseFloat(query.get("qoe_weight"));
+  if (Number.isFinite(qoeWeight)) session.qoe_weight = qoeWeight;
   const contentId = new URL(session.cid).pathname;
   byId("session-id").textContent = session.sid;
   byId("priority").textContent = "—";
@@ -158,6 +164,9 @@ async function load(event) {
               "ttlb",
               "d",
               "bl",
+              "br",
+              "bs",
+              "mtp",
             ],
           },
           {

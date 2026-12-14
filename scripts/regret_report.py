@@ -151,10 +151,14 @@ class Run:
     times: np.ndarray
     clients: list
     prior: float = None  # shared-prior strength of *_client strategies
+    context_mode: str = None  # LinUCB context ablation (decision / segment / none)
+    reward_mode: str = None  # segment reward when not the default ttlb (qoe / qoe_ttlb)
 
     @property
     def label(self):
-        return self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
+        text = self.strategy if self.prior is None else f"{self.strategy} (prior {self.prior:g})"
+        text = text if self.context_mode is None else f"{text} [context {self.context_mode}]"
+        return text if self.reward_mode is None else f"{text} {{reward {self.reward_mode}}}"
 
 
 def analyze(run_dir, summary, truth_path, delays, after):
@@ -223,7 +227,9 @@ def analyze(run_dir, summary, truth_path, delays, after):
     prior = config.get("client_prior_strength")
     return Run(run_dir, summary.get("run_id", run_dir.name), summary["strategy"],
                truth_path, times, clients,
-               float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None)
+               float(prior) if isinstance(prior, (int, float)) and not isinstance(prior, bool) else None,
+               config.get("context_mode") if isinstance(config.get("context_mode"), str) else None,
+               config.get("reward_mode") if config.get("reward_mode") in ("qoe", "qoe_ttlb") else None)
 
 
 def client_metrics(result):
@@ -266,6 +272,8 @@ def aggregate(run):
     return {
         "strategy": run.strategy,
         "client_prior_strength": run.prior,
+        "context_mode": run.context_mode,
+        "reward_mode": run.reward_mode or "ttlb",
         "run_id": run.run_id,
         "clients": len(run.clients),
         "observations": total,

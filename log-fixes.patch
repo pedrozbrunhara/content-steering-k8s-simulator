@@ -1,0 +1,129 @@
+diff --git a/README.md b/README.md
+index aa89a11..dc5bf7e 100644
+--- a/README.md
++++ b/README.md
+@@ -65,7 +65,7 @@ The first session defines the run's strategy and seed; conflicting records are r
+ 
+ Each valid video segment attempt with `e=rr`, session, and decision trains the requested URL's CDN, once per CMCD report. A response of `rc=0` or HTTP error 4xx/5xx receives zero reward. For a 2xx response, the reward is `d/(d+5×ttlb)`, using media duration `d` and download time `ttlb` in milliseconds. The factor 5 increases sensitivity to delivery-time differences; it is an experiment parameter, not a CMCD standard. A successful fallback CDN receives its own reward; no previous stall is attributed to it. The result is a limited indicator of media delivery capacity, not the session's observed QoE. This is a simulator choice, not a formula prescribed by CMCD or Content Steering.
+ 
+-`--reward-mode` (in `multi_client.py` and `run_grid.py`) replaces this reward for a run. `qoe` uses a per-segment QoE after Gama et al. (FGCS 2026, Eq. 1–2): quality `q(br) = 0.779·ln(613.848·br/2500)` in [1, 5], minus the switch `|q − q_previous|` of the same player, minus an estimated stall `max(0, ttlb − bl)` in seconds, clipped to [0, 5] and divided by 5. The player sends `br` and `bs` in the CMCD `rr` report for this. `qoe_ttlb` mixes it with the default reward, `w·qoe + (1 − w)·d/(d+5×ttlb)`, with `--qoe-weight w` (default 0.5). Startup delay is not part of the per-segment reward. Error responses still score zero; a 2xx report without `br` does not train (`missing_bitrate`). The default is `ttlb`.
++`--reward-mode` (in `multi_client.py` and `run_grid.py`) replaces this reward for a run. `qoe` uses a per-segment QoE after Gama et al. (FGCS 2026, Eq. 1–2): quality `q(br) = 0.779·ln(613.848·br/2500)` in [1, 5], minus the switch `|q − q_previous|` of the same player, minus an estimated stall `max(0, ttlb − bl)` in seconds (zero while `bl = 0`, which is startup), clipped to [0, 5] and divided by 5. The player sends `br` and `bs` in the CMCD `rr` report for this. `qoe_ttlb` mixes it with the default reward, `w·qoe + (1 − w)·d/(d+5×ttlb)`, with `--qoe-weight w` (default 0.5). Startup delay is not part of the per-segment reward. Error responses still score zero; a 2xx report without `br` does not train (`missing_bitrate`). The default is `ttlb`.
+ 
+ With the `_client` strategies each player gets its own ranking. Every correlated response also trains a per-session model (`run:<id>:sid:<sid>:model:<pathway>`, kept for every strategy and exposed as `client_model` in `/v1/state/<run_id>`). A new player starts from the run-wide ranking and moves to its own evidence as it accumulates; the shared model is capped, so it never outweighs what the player has measured. `fixed` and `random` have no per-client variant.
+ 
+@@ -85,7 +85,7 @@ Values declared by the client remain untrusted when copied to CDN logs. `mtp` is
+ - Telemetry service: `POST /v1/sessions`, `POST /v1/cmcd/events` (`application/cmcd`, 1–100 records), `GET /v1/state/<run_id>`, `GET /v1/learning/<run_id>` (paged with `after` and `count`), and `GET /healthz` on port 30600.
+ - Gateway inspection: `GET /`, `/healthz`, `/css/healthz`, `/telemetry/healthz`, and `/state/<run_id>` on port 80.
+ 
+-Sessions expire after one hour without renewal; the UI renews every 30 seconds. Run keys expire after 24 hours of inactivity. The Redis streams `run:<id>:decisions` and `run:<id>:observations` hold approximately the last 5,000 records. They are limited diagnostics, not durable storage. UDP logs are best effort. Every model update is also appended to `run:<id>:learning` (up to 200,000 records): time, session, CDN, decision and its context, `rc`, `ttfb`, `ttlb`, `d`, `bl`, `br`, `mtp`, `bs` and the reward. `multi_client.py` saves it as `observations.jsonl` in the run directory, with the runner's client number and role on each line.
++Sessions expire after one hour without renewal; the UI renews every 30 seconds. Run keys expire after 24 hours of inactivity. The Redis streams `run:<id>:decisions` and `run:<id>:observations` hold approximately the last 5,000 records. They are limited diagnostics, not durable storage. UDP logs are best effort. Every model update is also appended to `run:<id>:learning` (up to 200,000 records): time, session, CDN, decision and its context, `rc`, `ttfb`, `ttlb`, `d`, `bl`, `br`, `mtp`, `bs` and the reward, plus `segment` and `representation` parsed from the media URL (`sn` numbers every CMCD event of the session, not segments). An invalid `ttfb` (outside 0…`ttlb`) is stored as null. `multi_client.py` saves it as `observations.jsonl` in the run directory, with the runner's client number and role on each line.
+ 
+ ## Run five clients and warm up caches
+ 
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index b81ac2b..2eaad1f 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -56,6 +56,15 @@ def segment_qoe(quality, previous_quality, stall_seconds):
+     return min(5.0, max(0.0, quality - switch - stall_seconds))
+ 
+ 
++SEGMENT_NAME = re.compile(r"chunk-stream(\d+)-(\d+)\.m4s$")
++
++
++def segment_from_url(url):
++    """(representation, segment number) from a packaged media URL, or (None, None)."""
++    match = SEGMENT_NAME.search(urlsplit(url).path)
++    return (int(match[1]), int(match[2])) if match else (None, None)
++
++
+ def pathway_from_url(url):
+     parsed = urlsplit(url)
+     match = re.fullmatch(r"(cdn-[123])\.default\.svc\.cluster\.local", parsed.hostname or "")
+@@ -221,9 +230,11 @@ class TelemetryStore:
+                 quality = segment_quality(bitrate)
+                 previous = self.redis.hget(f"session:{sid}", "last_quality")
+                 # Stall estimate: the part of the download that outlasted the
+-                # buffer the player had when it requested the segment.
++                # buffer the player had when it requested the segment. With an
++                # empty buffer playback has not started yet: that wait is startup
++                # delay, which this per-segment reward leaves out.
+                 buffer_ms = cmcd_value(event, "bl", "v")
+-                stall = max(0.0, duration - buffer_ms) / 1000 if number(buffer_ms) and buffer_ms >= 0 else 0.0
++                stall = max(0.0, duration - buffer_ms) / 1000 if number(buffer_ms) and buffer_ms > 0 else 0.0
+                 qoe = segment_qoe(quality, float(previous) if previous is not None else None, stall)
+                 qoe_reward = qoe / 5
+                 weight = config.get("qoe_weight", DEFAULT_QOE_WEIGHT)
+@@ -256,17 +267,22 @@ class TelemetryStore:
+                 x1 = bl / (bl + 10000.0)
+         update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+                       a11=x1*x1, b0=reward*x0, b1=reward*x1)
++        ttfb = cmcd_value(event, "ttfb", "v")
++        if not (number(ttfb) and number(duration) and 0 <= ttfb <= duration):
++            ttfb = None  # dash.js can report a wall-clock time here instead of a duration
++        representation, segment = segment_from_url(url)
+         observation = dict(
+             received_at=time.time(), ts=event.get("ts"), sid=sid, sn=sequence,
++            segment=segment, representation=representation,
+             pathway=pathway, decision_id=decision_id,
+             decision_sequence=decision.get("sequence"),
+             preferred_pathway=decision.get("preferred_pathway"),
+             priority=decision.get("priority"),
+             decision_context=decision.get("context"), context=[x0, x1],
+-            rc=status, ttfb=cmcd_value(event, "ttfb", "v"), ttlb=duration,
++            rc=status, ttfb=ttfb, ttlb=duration,
+             d=cmcd_value(event, "d", "v"), bl=cmcd_value(event, "bl", "v"),
+             br=cmcd_value(event, "br", "v"), mtp=cmcd_value(event, "mtp", "v"),
+-            bs=cmcd_value(event, "bs", "v"),
++            bs=cmcd_value(event, "bs", "v") is True,  # CMCD sends bs only on starvation
+             reward=reward, reward_mode=reward_mode,
+         )
+         if qoe is not None:
+diff --git a/tests/test_learning_log.py b/tests/test_learning_log.py
+index a5c74f2..94b8c11 100644
+--- a/tests/test_learning_log.py
++++ b/tests/test_learning_log.py
+@@ -13,6 +13,7 @@ def test_every_model_update_is_logged_with_its_context(services):
+     assert record["ttlb"] == 250 and record["ttfb"] == 40 and record["bl"] == 6000
+     assert record["br"] == 2500 and record["mtp"] == 12000 and record["rc"] == 200
+     assert record["context"] == record["decision_context"] == [1.0, 0.0]
++    assert record["bs"] is False and record["segment"] is None  # test URL is not a packaged segment
+     assert abs(record["reward"] - 4000 / (4000 + 5 * 250)) < 1e-9
+     assert record["reward_mode"] == "ttlb" and "qoe" not in record
+ 
+@@ -40,3 +41,16 @@ def test_observation_only_events_are_not_logged(services):
+     store.register_session("run", "a", strategy="ucb1")
+     store.record_cmcd_event(dict(e="ps", sid="a", ts=1, sta="p"))
+     assert store.get_learning_log("run")["records"] == []
++
++
++def test_log_cleans_ttfb_and_names_the_segment(services):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1")
++    _, token = decision(client)
++    url = ("https://cdn-2.default.svc.cluster.local/Eldorado/4sec/avc/chunk-stream1-00012.m4s"
++           f"?cs_decision={token}")
++    event = dict(report(token, pathway="cdn-2", duration=300), url=url, ttfb=1797102863123, bs=True)
++    assert store.record_cmcd_event(event) == "learned"
++    (record,) = store.get_learning_log("run")["records"]
++    assert record["ttfb"] is None and record["bs"] is True
++    assert record["segment"] == 12 and record["representation"] == 1 and record["pathway"] == "cdn-2"
+diff --git a/tests/test_reward_mode.py b/tests/test_reward_mode.py
+index 52367a6..1539495 100644
+--- a/tests/test_reward_mode.py
++++ b/tests/test_reward_mode.py
+@@ -70,6 +70,14 @@ def test_qoe_reward_uses_bitrate_switch_and_stall(services, db):
+     assert updates[-1]["reward_mode"] == "qoe" and abs(updates[-1]["stall_s"] - 1.5) < 1e-9
+ 
+ 
++def test_empty_buffer_is_startup_not_stall(services, db):
++    client, _, store = services
++    store.register_session("run", "a", strategy="ucb1", reward_mode="qoe")
++    _, token = decision(client)
++    assert store.record_cmcd_event(qoe_report(token, br=2500, bl=0, ttlb=900)) == "learned"
++    assert abs(mean_reward(db) - segment_quality(2500) / 5) < 1e-9
++
++
+ def test_mixed_reward_weights_qoe_and_delivery_time(services, db):
+     client, _, store = services
+     store.register_session("run", "a", strategy="linucb", reward_mode="qoe_ttlb", qoe_weight=0.25)

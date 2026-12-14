@@ -1,0 +1,234 @@
+diff --git a/README.md b/README.md
+index b2266f0..aa89a11 100644
+--- a/README.md
++++ b/README.md
+@@ -82,10 +82,10 @@ Values declared by the client remain untrusted when copied to CDN logs. `mtp` is
+ ## Interfaces and State
+ 
+ - CSS service: `GET /manifest.json` and `GET /healthz` on port 30500.
+-- Telemetry service: `POST /v1/sessions`, `POST /v1/cmcd/events` (`application/cmcd`, 1–100 records), `GET /v1/state/<run_id>`, and `GET /healthz` on port 30600.
++- Telemetry service: `POST /v1/sessions`, `POST /v1/cmcd/events` (`application/cmcd`, 1–100 records), `GET /v1/state/<run_id>`, `GET /v1/learning/<run_id>` (paged with `after` and `count`), and `GET /healthz` on port 30600.
+ - Gateway inspection: `GET /`, `/healthz`, `/css/healthz`, `/telemetry/healthz`, and `/state/<run_id>` on port 80.
+ 
+-Sessions expire after one hour without renewal; the UI renews every 30 seconds. Run keys expire after 24 hours of inactivity. The Redis streams `run:<id>:decisions` and `run:<id>:observations` hold approximately the last 5,000 records. They are limited diagnostics, not durable storage. UDP logs are best effort.
++Sessions expire after one hour without renewal; the UI renews every 30 seconds. Run keys expire after 24 hours of inactivity. The Redis streams `run:<id>:decisions` and `run:<id>:observations` hold approximately the last 5,000 records. They are limited diagnostics, not durable storage. UDP logs are best effort. Every model update is also appended to `run:<id>:learning` (up to 200,000 records): time, session, CDN, decision and its context, `rc`, `ttfb`, `ttlb`, `d`, `bl`, `br`, `mtp`, `bs` and the reward. `multi_client.py` saves it as `observations.jsonl` in the run directory, with the runner's client number and role on each line.
+ 
+ ## Run five clients and warm up caches
+ 
+diff --git a/client/assets/js/main.js b/client/assets/js/main.js
+index c13414e..6d151f6 100644
+--- a/client/assets/js/main.js
++++ b/client/assets/js/main.js
+@@ -166,6 +166,7 @@ async function load(event) {
+               "bl",
+               "br",
+               "bs",
++              "mtp",
+             ],
+           },
+           {
+diff --git a/scripts/multi_client.py b/scripts/multi_client.py
+index c677b57..81cf164 100644
+--- a/scripts/multi_client.py
++++ b/scripts/multi_client.py
+@@ -342,6 +342,37 @@ def read_state(base, run_id, timeout):
+             time.sleep(0.2)
+ 
+ 
++def write_learning_log(base, run_id, sessions, path, timeout):
++    """Save every model update of the run (telemetry /v1/learning) as JSON lines.
++
++    Each line is one video segment that trained the model, with the decision,
++    its context, the CMCD measurements and the reward; `client` and `role`
++    come from this runner's session table. Returns the number of lines.
++    """
++    by_sid = {s["sid"]: s for s in sessions}
++    after, written = "-", 0
++    with path.open("w") as handle:
++        while True:
++            url = f"{base}/v1/learning/{run_id}?count=5000&after={after}"
++            for attempt in range(3):
++                try:
++                    with urlopen(url, timeout=timeout) as response:
++                        page = json.load(response)
++                    break
++                except OSError:
++                    if attempt == 2:
++                        raise
++                    time.sleep(0.2)
++            for record in page["records"]:
++                session = by_sid.get(record.get("sid"), {})
++                record.update(client=session.get("client"), role=session.get("role"))
++                handle.write(json.dumps(record) + "\n")
++                written += 1
++            if not page.get("next"):
++                return written
++            after = page["next"]
++
++
+ def learned_video_report(body, result):
+     """Extract the one accepted successful video report in a CMCD POST."""
+     if result.get("results", {}).get("learned") != 1:
+@@ -871,6 +902,14 @@ def observe(playwright, args, strategy, output, warmup=None):
+             )
+             + "\n"
+         )
++        try:
++            observations_logged = write_learning_log(
++                args.telemetry_base, run_id, sessions,
++                directory / "observations.jsonl", args.timeout,
++            )
++        except (OSError, ValueError, KeyError) as error:
++            observations_logged = None
++            problems.append(f"observations.jsonl not saved: {error}")
+         summary = {
+             "run_id": run_id,
+             "strategy": strategy,
+@@ -890,6 +929,7 @@ def observe(playwright, args, strategy, output, warmup=None):
+                 for k, v in vars(args).items()
+                 if k not in ("player_endpoints", "telemetry_base")
+             },
++            "observations_logged": observations_logged,
+             "observation_start": observation_start,
+             "observation_end": observation_end,
+             "delivery_calibration": delivery_calibration,
+diff --git a/telemetry-service/src/app.py b/telemetry-service/src/app.py
+index 3384eea..b4176a0 100644
+--- a/telemetry-service/src/app.py
++++ b/telemetry-service/src/app.py
+@@ -1,5 +1,6 @@
+ import json
+ import logging
++import re
+ import socketserver
+ import threading
+ from collections import Counter
+@@ -69,6 +70,18 @@ def cmcd_events():
+     return jsonify(results=results)
+ 
+ 
++@app.get("/v1/learning/<run_id>")
++def learning_log(run_id):
++    after = request.args.get("after", "-")
++    if after != "-" and not re.fullmatch(r"\d+-\d+", after):
++        return jsonify(error="after must be a stream id"), 400
++    try:
++        count = min(5000, max(1, int(request.args.get("count", 1000))))
++    except ValueError:
++        return jsonify(error="count must be an integer"), 400
++    return jsonify(store.get_learning_log(run_id, after, count))
++
++
+ @app.get("/v1/state/<run_id>")
+ def state(run_id):
+     return jsonify(store.get_state(run_id))
+diff --git a/telemetry-service/src/store.py b/telemetry-service/src/store.py
+index 440ae21..b81ac2b 100644
+--- a/telemetry-service/src/store.py
++++ b/telemetry-service/src/store.py
+@@ -33,6 +33,10 @@ QOE_A1, QOE_A2 = 0.779, 613.848
+ QOE_MAX_BITRATE_KBPS = float(os.getenv("QOE_MAX_BITRATE_KBPS", "2500"))
+ IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+ SESSION_TTL = int(os.getenv("SESSION_TTL_SECONDS", "3600"))
++# run:<id>:learning keeps one record per model update (the dataset for offline
++# analysis and for training other policies). Sized for long multi-client runs,
++# unlike the 5,000-record diagnostic streams.
++LEARNING_LOG_MAXLEN = int(os.getenv("LEARNING_LOG_MAXLEN", "200000"))
+ RUN_TTL = int(os.getenv("RUN_TTL_SECONDS", "86400"))
+ 
+ 
+@@ -252,6 +256,21 @@ class TelemetryStore:
+                 x1 = bl / (bl + 10000.0)
+         update = dict(reward_sum=reward, a00=x0*x0, a01=x0*x1,
+                       a11=x1*x1, b0=reward*x0, b1=reward*x1)
++        observation = dict(
++            received_at=time.time(), ts=event.get("ts"), sid=sid, sn=sequence,
++            pathway=pathway, decision_id=decision_id,
++            decision_sequence=decision.get("sequence"),
++            preferred_pathway=decision.get("preferred_pathway"),
++            priority=decision.get("priority"),
++            decision_context=decision.get("context"), context=[x0, x1],
++            rc=status, ttfb=cmcd_value(event, "ttfb", "v"), ttlb=duration,
++            d=cmcd_value(event, "d", "v"), bl=cmcd_value(event, "bl", "v"),
++            br=cmcd_value(event, "br", "v"), mtp=cmcd_value(event, "mtp", "v"),
++            bs=cmcd_value(event, "bs", "v"),
++            reward=reward, reward_mode=reward_mode,
++        )
++        if qoe is not None:
++            observation.update(qoe=qoe, stall_s=stall)
+         with self.redis.pipeline() as pipe:
+             while True:
+                 try:
+@@ -268,6 +287,10 @@ class TelemetryStore:
+                     pipe.set(f"run:{run_id}:last_feedback", time.time(), ex=RUN_TTL)
+                     if qoe is not None:
+                         pipe.hset(f"session:{sid}", "last_quality", quality)
++                    learning_key = f"run:{run_id}:learning"
++                    pipe.xadd(learning_key, {"data": json.dumps(observation)},
++                              maxlen=LEARNING_LOG_MAXLEN, approximate=False)
++                    pipe.expire(learning_key, RUN_TTL)
+                     self._audit(pipe, run_id, "learning_update", event, decision=decision,
+                                 pathway=pathway, reward=reward, reward_mode=reward_mode,
+                                 **({"qoe": qoe, "stall_s": stall} if qoe is not None else {}))
+@@ -276,6 +299,13 @@ class TelemetryStore:
+                 except redis.WatchError:
+                     continue
+ 
++    def get_learning_log(self, run_id, after="-", count=1000):
++        """One page of model updates, oldest first; `next` is the cursor for the next page."""
++        start = "-" if after in ("", "-") else f"({after}"
++        entries = self.redis.xrange(f"run:{run_id}:learning", min=start, max="+", count=count)
++        records = [dict(json.loads(fields["data"]), id=entry_id) for entry_id, fields in entries]
++        return dict(records=records, next=entries[-1][0] if len(entries) == count else None)
++
+     def _config(self, run_id):
+         raw = self.redis.get(f"run:{run_id}:config")
+         return json.loads(raw) if raw else {}
+diff --git a/tests/test_learning_log.py b/tests/test_learning_log.py
+new file mode 100644
+index 0000000..a5c74f2
+--- /dev/null
++++ b/tests/test_learning_log.py
+@@ -0,0 +1,42 @@
++from test_client_scope import decision, report
++
++
++def test_every_model_update_is_logged_with_its_context(services):
++    client, telemetry_client, store = services
++    store.register_session("run", "a", strategy="linucb")
++    _, token = decision(client)
++    event = dict(report(token, duration=250), bl=6000, br=2500, mtp=12000, ttfb=40)
++    assert store.record_cmcd_event(event) == "learned"
++    assert store.record_cmcd_event(event) == "already_observed"  # duplicates are not logged
++    (record,) = store.get_learning_log("run")["records"]
++    assert record["sid"] == "a" and record["pathway"] == "cdn-1" and record["decision_id"] == token
++    assert record["ttlb"] == 250 and record["ttfb"] == 40 and record["bl"] == 6000
++    assert record["br"] == 2500 and record["mtp"] == 12000 and record["rc"] == 200
++    assert record["context"] == record["decision_context"] == [1.0, 0.0]
++    assert abs(record["reward"] - 4000 / (4000 + 5 * 250)) < 1e-9
++    assert record["reward_mode"] == "ttlb" and "qoe" not in record
++
++
++def test_learning_log_pages_through_the_endpoint(services):
++    client, telemetry_client, store = services
++    store.register_session("run", "a", strategy="ucb1")
++    _, token = decision(client)
++    for sequence in range(5):
++        assert store.record_cmcd_event(report(token, sequence=sequence)) == "learned"
++    seen, after = [], "-"
++    while True:
++        page = telemetry_client.get(f"/v1/learning/run?count=2&after={after}").get_json()
++        seen += [r["sn"] for r in page["records"]]
++        if not page["next"]:
++            break
++        after = page["next"]
++    assert seen == [0, 1, 2, 3, 4]
++    assert telemetry_client.get("/v1/learning/run?after=bad").status_code == 400
++    assert telemetry_client.get("/v1/learning/unknown").get_json() == {"records": [], "next": None}
++
++
++def test_observation_only_events_are_not_logged(services):
++    _, _, store = services
++    store.register_session("run", "a", strategy="ucb1")
++    store.record_cmcd_event(dict(e="ps", sid="a", ts=1, sta="p"))
++    assert store.get_learning_log("run")["records"] == []

@@ -9,3 +9,7 @@ k8s-certs.yaml
 
 *.pyc
 *.pem
+
+# Video files and macOS metadata
+*.mp4
+.DS_Store
